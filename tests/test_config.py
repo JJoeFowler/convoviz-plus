@@ -74,6 +74,13 @@ def test_overrides() -> None:
     assert config.render.branches == "active"
 
 
+@pytest.mark.parametrize("layout", ["year", "month", "flat"])
+def test_every_layout_is_accepted(tmp_path: Path, layout: str) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(f"layout = '{layout}'")
+    assert load_config(path).layout == layout
+
+
 @pytest.mark.parametrize(
     ("content", "hint"),
     [

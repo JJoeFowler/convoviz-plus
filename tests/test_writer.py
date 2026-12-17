@@ -97,6 +97,32 @@ def test_flat_layout(run) -> None:
     assert _notes(out) == ["conversations/2026-01-01 Chat.md"]
 
 
+def test_month_layout(run) -> None:
+    march = BASE_TIME + 72 * 86_400  # 2026-03-14
+    _, out = run([_conv(), _conv("Later", 2, created=march)], layout="month")
+    assert _notes(out) == [
+        "conversations/2026/01/2026-01-01 Chat.md",
+        "conversations/2026/03/2026-03-14 Later.md",
+    ]
+    note = (out / "conversations/2026/01/2026-01-01 Chat.md").read_text()
+    assert "![](../../../attachments/image_0000img1.png)" in note
+
+
+def test_switching_to_month_layout_moves_only_untouched_notes(run) -> None:
+    # An archive written by year, then converted again by month: notes convoviz
+    # manages move into month folders; a note the user edited stays where it is.
+    _, out = run([_conv("Kept", 1), _conv("Edited", 2)])
+    edited = out / "conversations/2026/2026-01-01 Edited.md"
+    edited.write_text(edited.read_text() + "\nMy notes\n")
+    report, _ = run([_conv("Kept", 1), _conv("Edited", 2)], layout="month")
+    assert report.moved == 1
+    assert _notes(out) == [
+        "conversations/2026/01/2026-01-01 Kept.md",
+        "conversations/2026/2026-01-01 Edited.md",
+    ]
+    assert "My notes" in edited.read_text()
+
+
 def test_non_latin_titles_keep_their_filenames(run) -> None:
     # Issue #64: 0.x reduced titles to ASCII, so Cyrillic ones became "untitled".
     _, out = run([_conv("Синонимы для каталога")])
@@ -243,6 +269,18 @@ def test_dates_follow_the_configured_timezone(tmp_path: Path, load, options: Ren
     tokyo = replace(options, timezone=ZoneInfo("Asia/Tokyo"))
     Writer(tmp_path / "out", tokyo, Diagnostics()).write(export)
     assert _notes(tmp_path / "out") == ["conversations/2026/2026-01-02 Chat.md"]
+
+
+def test_month_folder_follows_the_configured_timezone(
+    tmp_path: Path, load, options: RenderOptions
+) -> None:
+    from zoneinfo import ZoneInfo
+
+    month_end_utc = 1_769_889_600.0  # 2026-01-31T20:00:00Z = 2026-02-01 05:00 in Tokyo
+    export, _ = load(write_export(tmp_path / "e.zip", [_conv(created=month_end_utc)]))
+    tokyo = replace(options, timezone=ZoneInfo("Asia/Tokyo"))
+    Writer(tmp_path / "out", tokyo, Diagnostics(), layout="month").write(export)
+    assert _notes(tmp_path / "out") == ["conversations/2026/02/2026-02-01 Chat.md"]
 
 
 def test_interrupted_run_is_resumed_without_duplicates(run) -> None:

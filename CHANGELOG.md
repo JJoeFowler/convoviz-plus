@@ -5,6 +5,13 @@ versions follow [SemVer](https://semver.org).
 
 ## Unreleased
 
+### Added
+
+- A `month` layout (`--layout month`, or `layout = "month"` in the config file) puts
+  notes in a folder per month inside each year's: `conversations/2026/03/2026-03-14 Title.md`.
+  Switching an existing archive to it moves the notes convoviz manages; notes you
+  edited or moved stay where they are.
+
 ## 2.0.1 — 2026-11
 
 ### Fixed
