@@ -454,7 +454,8 @@ def test_project_pages(tmp_path: Path) -> None:
     assert set(paths) == {"projects/Garden (b0b0b0b0).md", "projects/Garden (ffffffff).md"}
     docs = project_doc_paths("projects/Garden.md", replace(project, docs=project.docs * 2))
     assert docs == ["projects/Garden/soil.pdf.md", "projects/Garden/soil.pdf (2).md"]
-    text = render_project(project, docs[:1], "projects/Garden.md", RenderOptions())
+    # UTC, not the machine's zone: the project's dates are midnight UTC.
+    text = render_project(project, docs[:1], "projects/Garden.md", RenderOptions(timezone=UTC))
     assert 'project_id: "b0b0b0b0-0000-4000-8000-000000000001"' in text
     assert '  - "claude"' in text
     assert "## Instructions\n\nAnswer as a # gardener." in text
