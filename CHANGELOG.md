@@ -12,6 +12,12 @@ versions follow [SemVer](https://semver.org).
   Switching an existing archive to it moves the notes convoviz manages; notes you
   edited or moved stay where they are.
 
+### Fixed
+
+- A note that has to take a distinct name, because another chat on the same day has
+  the same title, no longer overwrites a file already on that name: one of your own,
+  or a note you moved there. It takes the next free name, `Title (1a2b3c4d) (2).md`.
+
 ## 2.0.1 — 2026-11
 
 ### Fixed
