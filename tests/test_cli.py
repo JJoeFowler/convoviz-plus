@@ -284,7 +284,8 @@ def test_damaged_files_in_the_zip_are_reported_and_skipped(
     _damage(export, b"LOST-SHARD")
     _damage(export, b"LOST-IMAGE")
     out = tmp_path / "out"
-    assert _run([str(export), "-o", str(out), "--no-insights"]) == 1
+    # --timezone UTC: the note's name is dated from a midnight-UTC conversation.
+    assert _run([str(export), "-o", str(out), "--no-insights", "--timezone", "UTC"]) == 1
     printed = capsys.readouterr().out
     assert "could not read conversations-001.json: damaged" in printed
     assert "could not copy file_0-a.dat: damaged" in printed
