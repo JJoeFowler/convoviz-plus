@@ -380,6 +380,7 @@ def _run(paths: list[Path], settings: Config, *, force: bool, quiet: bool) -> in
             settings.render,
             diagnostics,
             layout=settings.layout,
+            name_separator=settings.name_separator,
             force=force,
         )
         progress = Progress(

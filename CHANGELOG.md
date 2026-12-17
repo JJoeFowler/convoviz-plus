@@ -11,6 +11,9 @@ versions follow [SemVer](https://semver.org).
   notes in a folder per month inside each year's: `conversations/2026/03/2026-03-14 Title.md`.
   Switching an existing archive to it moves the notes convoviz manages; notes you
   edited or moved stay where they are.
+- `name_separator` in the config file sets what goes between the date and the title
+  in a note's name. `" -- "` gives `2026-03-14 -- Title.md`, which keeps the date
+  apart from titles that already start with one. The default stays a single space.
 
 ### Fixed
 

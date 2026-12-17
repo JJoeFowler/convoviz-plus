@@ -57,6 +57,7 @@ def run(tmp_path: Path, load, options: RenderOptions):
         *,
         force: bool = False,
         layout: Layout = "year",
+        name_separator: str = " ",
         files: dict | None = None,
         progress=None,
     ):
@@ -67,7 +68,9 @@ def run(tmp_path: Path, load, options: RenderOptions):
         )
         export, _ = load(path)
         diagnostics = Diagnostics()
-        writer = Writer(out, options, diagnostics, layout=layout, force=force)
+        writer = Writer(
+            out, options, diagnostics, layout=layout, name_separator=name_separator, force=force
+        )
         report = writer.write(export, progress=progress)
         return report, out
 
@@ -148,6 +151,29 @@ def test_month_migration_keeps_a_pinned_note_on_the_suffixed_name(run) -> None:
     assert entries["00000000-0000-4000-8000-000000000003"]["pinned"]
     assert (out / "index.md").read_text().count("Same%20%2800000000%29.md)") == 1
     assert report.moved == 0
+
+
+def test_name_separator_sets_off_the_date_even_from_a_dated_title(run) -> None:
+    # A title the user already started with a date keeps it: the name shows the
+    # real title, and the separator marks where convoviz's date ends.
+    _, out = run([_conv(), _conv("2026-01-01 - 8am - Plan", 2)], name_separator=" -- ")
+    assert _notes(out) == [
+        "conversations/2026/2026-01-01 -- 2026-01-01 - 8am - Plan.md",
+        "conversations/2026/2026-01-01 -- Chat.md",
+    ]
+
+
+def test_changing_the_name_separator_renames_only_untouched_notes(run) -> None:
+    _, out = run([_conv("Kept", 1), _conv("Edited", 2)])
+    edited = out / "conversations/2026/2026-01-01 Edited.md"
+    edited.write_text(edited.read_text() + "\nMy notes\n")
+    report, _ = run([_conv("Kept", 1), _conv("Edited", 2)], name_separator=" -- ")
+    assert report.moved == 1
+    assert _notes(out) == [
+        "conversations/2026/2026-01-01 -- Kept.md",
+        "conversations/2026/2026-01-01 Edited.md",
+    ]
+    assert "My notes" in edited.read_text()
 
 
 def test_non_latin_titles_keep_their_filenames(run) -> None:
