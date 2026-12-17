@@ -4,6 +4,7 @@ Layout::
 
     <output>/
       conversations/2026/2026-03-14 Title.md   (layout "month": conversations/2026/03/…)
+                                               (date and title joined by ``name_separator``)
       attachments/…
       canvas/Title (1a2b3c4d).py   the final version of each ChatGPT Canvas document
       artifacts/Title (1a2b3c4d).html   … and of each Claude artifact or file
@@ -83,6 +84,7 @@ Layout = Literal["year", "month", "flat"]
 STATE_DIR = ".convoviz"
 STATE_VERSION = 2
 CONVERSATIONS_DIR = "conversations"
+DEFAULT_NAME_SEPARATOR = " "
 
 
 @dataclass(slots=True)
@@ -223,10 +225,19 @@ def _atomic_write(path: Path, data: bytes) -> None:
         raise
 
 
-def note_path(conversation: Conversation, layout: Layout, options: RenderOptions) -> str:
-    """Preferred relative path of a conversation's note."""
+def note_path(
+    conversation: Conversation,
+    layout: Layout,
+    options: RenderOptions,
+    separator: str = DEFAULT_NAME_SEPARATOR,
+) -> str:
+    """Preferred relative path of a conversation's note.
+
+    The name is the creation date, ``separator``, then the title as it is, even
+    when the title itself starts with a date: the name must show the real title.
+    """
     created = local_time(conversation.created, options.timezone)
-    name = f"{created:%Y-%m-%d} {safe_stem(conversation.title)}.md"
+    name = f"{created:%Y-%m-%d}{separator}{safe_stem(conversation.title)}.md"
     if layout == "year":
         return f"{CONVERSATIONS_DIR}/{created:%Y}/{name}"
     if layout == "month":
@@ -259,12 +270,14 @@ class Writer:
         diagnostics: Diagnostics,
         *,
         layout: Layout = "year",
+        name_separator: str = DEFAULT_NAME_SEPARATOR,
         force: bool = False,
     ) -> None:
         self.output = output
         self.options = options
         self.diagnostics = diagnostics
         self.layout = layout
+        self.name_separator = name_separator
         self.force = force
         self.state = State.load(output, diagnostics)
         self.report = WriteReport()
@@ -344,7 +357,7 @@ class Writer:
             elif conversation.id in self._adopted:
                 path = self._adopted[conversation.id]
             else:
-                preferred = note_path(conversation, self.layout, self.options)
+                preferred = note_path(conversation, self.layout, self.options, self.name_separator)
                 path = next(
                     candidate
                     for candidate in _candidate_paths(preferred, conversation.id)
@@ -389,7 +402,7 @@ class Writer:
         else:
             # An adopted note has no history: any difference may be the user's.
             edited = adopted and _sha(target.read_bytes()) != digest
-        canonical = note_path(conversation, self.layout, self.options)
+        canonical = note_path(conversation, self.layout, self.options, self.name_separator)
         entry = Entry(
             path=rel,
             sha256=digest,

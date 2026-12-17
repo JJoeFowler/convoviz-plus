@@ -36,6 +36,18 @@ def safe_stem(title: str, *, fallback: str = "Untitled", max_bytes: int = MAX_ST
     return text
 
 
+def is_safe_fragment(text: str) -> bool:
+    """Whether ``text`` can sit inside a file name unchanged on every platform.
+
+    Used for the separator between a note's date and its title: it must keep
+    every character ``safe_stem`` would remove (path separators, Windows-reserved
+    and link-breaking characters, control and invisible characters) out.
+    """
+    if not text or _UNSAFE_RE.search(text):
+        return False
+    return all(unicodedata.category(ch) not in ("Cf", "Cc", "Cs", "Co") for ch in text)
+
+
 def _truncate_bytes(text: str, max_bytes: int) -> str:
     """Truncate to ``max_bytes`` of UTF-8 without splitting a character; prefer word breaks."""
     encoded = text.encode("utf-8")

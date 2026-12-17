@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from convoviz.fsnames import MAX_STEM_BYTES, safe_stem, slug
+from convoviz.fsnames import MAX_STEM_BYTES, is_safe_fragment, safe_stem, slug
 
 UNSAFE = set('<>:"/\\|?*[]#^')
 
@@ -48,3 +49,20 @@ def test_safe_stem_is_always_safe(title: str) -> None:
     assert len(stem.encode()) <= MAX_STEM_BYTES + 3
     assert stem == stem.strip(" .") or stem.endswith("_")
     assert all(ord(c) >= 32 for c in stem)
+
+
+@pytest.mark.parametrize(
+    ("text", "safe"),
+    [
+        (" ", True),
+        (" -- ", True),
+        ("_", True),
+        ("", False),
+        (" / ", False),
+        (":", False),
+        ("#", False),
+        ("a\u200bb", False),  # an invisible zero-width space
+    ],
+)
+def test_is_safe_fragment(text: str, safe: bool) -> None:
+    assert is_safe_fragment(text) is safe

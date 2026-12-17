@@ -10,8 +10,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import platformdirs
 
+from convoviz.fsnames import is_safe_fragment
 from convoviz.render import Branches, RenderOptions
-from convoviz.writer import Layout
+from convoviz.writer import DEFAULT_NAME_SEPARATOR, Layout
 
 APP_NAME = "convoviz"
 
@@ -27,6 +28,12 @@ output = "{output}"
 # "month": conversations/2026/03/2026-03-14 Title.md
 # "flat":  conversations/2026-03-14 Title.md
 layout = "year"
+
+# What goes between the date and the title in a note's name. " -- " gives
+# "2026-03-14 -- Title.md", which keeps the date apart from titles that start
+# with a date of their own. Changing it renames the notes convoviz manages on the
+# next run; notes you edited or moved keep their names.
+name_separator = " "
 
 # Write insights.html (charts of your usage).
 insights = true
@@ -74,6 +81,7 @@ class Config:
 
     output: Path = field(default_factory=default_output)
     layout: Layout = "year"
+    name_separator: str = DEFAULT_NAME_SEPARATOR
     insights: bool = True
     ignored_words: frozenset[str] = frozenset()
     render: RenderOptions = field(default_factory=RenderOptions)
@@ -88,7 +96,7 @@ class Config:
         return config
 
 
-_TOP_KEYS = frozenset({"output", "layout", "insights", "ignored_words"})
+_TOP_KEYS = frozenset({"output", "layout", "name_separator", "insights", "ignored_words"})
 _MARKDOWN_KEYS = frozenset(
     {
         "user_label",
@@ -143,6 +151,14 @@ def _from_dict(data: dict[str, Any], path: Path) -> Config:
         if data["layout"] not in get_args(Layout):
             raise fail(f"layout must be one of {', '.join(get_args(Layout))}")
         config = replace(config, layout=data["layout"])
+    if "name_separator" in data:
+        separator = data["name_separator"]
+        if not isinstance(separator, str) or not is_safe_fragment(separator):
+            raise fail(
+                'name_separator must be text that can go in a file name, e.g. " -- "'
+                ' (not empty, and none of < > : " / \\ | ? * [ ] # ^)'
+            )
+        config = replace(config, name_separator=separator)
     if "insights" in data:
         config = replace(config, insights=_bool(data["insights"], "insights", fail))
     if "ignored_words" in data:

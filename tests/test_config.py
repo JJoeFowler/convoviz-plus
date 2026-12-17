@@ -23,11 +23,13 @@ def test_default_config_file_matches_defaults(tmp_path: Path) -> None:
     loaded = load_config(path)
     defaults = Config()
     assert loaded.render == defaults.render
-    assert (loaded.layout, loaded.insights, loaded.output) == (
+    assert (loaded.layout, loaded.name_separator, loaded.insights, loaded.output) == (
         defaults.layout,
+        defaults.name_separator,
         defaults.insights,
         defaults.output,
     )
+    assert defaults.name_separator == " "
     assert "{output}" in DEFAULT_CONFIG
 
 
@@ -52,6 +54,9 @@ def test_values_are_read(tmp_path: Path) -> None:
     "content",
     [
         "layout = 'tree'",
+        "name_separator = ''",
+        "name_separator = ' / '",
+        "name_separator = 3",
         "colour = 1",
         "ignored_words = 'foo'",
         "[markdown]\nbranches = 'some'",
@@ -72,6 +77,12 @@ def test_overrides() -> None:
     config = Config().with_overrides(layout="flat", branches="active", output=None)
     assert config.layout == "flat"
     assert config.render.branches == "active"
+
+
+def test_name_separator_is_read(tmp_path: Path) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text("name_separator = ' -- '")
+    assert load_config(path).name_separator == " -- "
 
 
 @pytest.mark.parametrize("layout", ["year", "month", "flat"])
