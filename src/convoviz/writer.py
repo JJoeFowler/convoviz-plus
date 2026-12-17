@@ -3,7 +3,7 @@
 Layout::
 
     <output>/
-      conversations/2026/2026-03-14 Title.md
+      conversations/2026/2026-03-14 Title.md   (layout "month": conversations/2026/03/…)
       attachments/…
       canvas/Title (1a2b3c4d).py   the final version of each ChatGPT Canvas document
       artifacts/Title (1a2b3c4d).html   … and of each Claude artifact or file
@@ -78,7 +78,7 @@ if TYPE_CHECKING:
     from convoviz.model import Conversation
     from convoviz.render import RenderOptions
 
-Layout = Literal["year", "flat"]
+Layout = Literal["year", "month", "flat"]
 STATE_DIR = ".convoviz"
 STATE_VERSION = 2
 CONVERSATIONS_DIR = "conversations"
@@ -228,6 +228,8 @@ def note_path(conversation: Conversation, layout: Layout, options: RenderOptions
     name = f"{created:%Y-%m-%d} {safe_stem(conversation.title)}.md"
     if layout == "year":
         return f"{CONVERSATIONS_DIR}/{created:%Y}/{name}"
+    if layout == "month":
+        return f"{CONVERSATIONS_DIR}/{created:%Y}/{created:%m}/{name}"
     return f"{CONVERSATIONS_DIR}/{name}"
 
 

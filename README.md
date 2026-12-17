@@ -153,6 +153,7 @@ convoviz ~/Downloads/chatgpt-export.zip -o ~/Notes/ChatGPT
 | Flag | |
 |---|---|
 | `-o PATH` | Output folder |
+| `--layout month` | A folder per month inside each year's (`2026/03/`) |
 | `--layout flat` | All notes in one folder, not one per year |
 | `--branches active` | Only the replies you last viewed |
 | `--timezone Europe/Paris` | Time zone for dates |

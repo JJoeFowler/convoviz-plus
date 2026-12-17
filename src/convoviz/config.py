@@ -23,7 +23,9 @@ DEFAULT_CONFIG = """\
 # what changed and never overwrites notes you edited (unless --force).
 output = "{output}"
 
-# "year": conversations/2026/2026-03-14 Title.md    "flat": conversations/2026-03-14 Title.md
+# "year":  conversations/2026/2026-03-14 Title.md
+# "month": conversations/2026/03/2026-03-14 Title.md
+# "flat":  conversations/2026-03-14 Title.md
 layout = "year"
 
 # Write insights.html (charts of your usage).

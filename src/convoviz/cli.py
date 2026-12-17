@@ -120,7 +120,8 @@ def convert(
         Folder to write the archive to. Default: from the config file, else
         ~/Documents/Chat Archive.
     layout
-        "year" puts notes in one folder per year; "flat" in a single folder.
+        "year" puts notes in one folder per year; "month" in a folder per month
+        inside each year's (2026/03); "flat" in a single folder.
     branches
         "all" keeps edited/regenerated alternatives (folded); "active" keeps only
         the branch you last viewed.
