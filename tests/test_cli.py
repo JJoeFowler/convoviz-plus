@@ -207,6 +207,33 @@ def test_config_commands(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> 
     assert _run(["config", "init", "--force"]) == 0
 
 
+def test_name_separator_from_the_config_file_names_the_notes(tmp_path: Path) -> None:
+    config = tmp_path / "custom.toml"
+    config.write_text('name_separator = " -- "')
+    out = tmp_path / "out"
+
+    code = _run(
+        [str(_export(tmp_path)), "-o", str(out), "--timezone", "UTC", "--config", str(config)]
+    )
+
+    assert code == 0
+    assert (out / "conversations/2026/2026-01-01 -- Hello.md").exists()
+
+
+def test_bad_name_separator_stops_before_anything_is_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = tmp_path / "custom.toml"
+    config.write_text('name_separator = "' + "-" * 17 + '"')
+    out = tmp_path / "out"
+
+    code = _run([str(_export(tmp_path)), "-o", str(out), "--config", str(config)])
+
+    assert code == 2
+    assert "name_separator must be at most 16 bytes" in capsys.readouterr().err
+    assert not out.exists()
+
+
 def test_old_config_file_explains_the_upgrade(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

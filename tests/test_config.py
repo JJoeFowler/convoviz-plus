@@ -57,6 +57,10 @@ def test_values_are_read(tmp_path: Path) -> None:
         "name_separator = ''",
         "name_separator = ' / '",
         "name_separator = 3",
+        "name_separator = [' -- ']",
+        "name_separator = { a = ' -- ' }",
+        'name_separator = " \\u200b "',
+        'name_separator = " \\t "',
         "colour = 1",
         "ignored_words = 'foo'",
         "[markdown]\nbranches = 'some'",
@@ -83,6 +87,39 @@ def test_name_separator_is_read(tmp_path: Path) -> None:
     path = tmp_path / "c.toml"
     path.write_text("name_separator = ' -- '")
     assert load_config(path).name_separator == " -- "
+
+
+@pytest.mark.parametrize(
+    ("separator", "accepted"),
+    [
+        ("-" * 16, True),
+        ("é" * 8, True),  # 16 bytes
+        ("-" * 17, False),
+        (" " + "é" * 8, False),  # 17 bytes
+        ("-" * 300, False),
+    ],
+)
+def test_name_separator_is_limited_to_16_bytes(
+    tmp_path: Path, separator: str, accepted: bool
+) -> None:
+    path = tmp_path / "c.toml"
+    path.write_text(f'name_separator = "{separator}"', encoding="utf-8")
+
+    if accepted:
+        assert load_config(path).name_separator == separator
+    else:
+        with pytest.raises(ConfigError, match="name_separator must be at most 16 bytes"):
+            load_config(path)
+
+
+def test_name_separator_is_normalized_to_nfc(tmp_path: Path) -> None:
+    # "e" followed by a combining acute accent reads the same as "é".
+    path = tmp_path / "c.toml"
+    path.write_text('name_separator = " e\\u0301 "')
+
+    separator = load_config(path).name_separator
+
+    assert separator == " \u00e9 "
 
 
 @pytest.mark.parametrize("layout", ["year", "month", "flat"])

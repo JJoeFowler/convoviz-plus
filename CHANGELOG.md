@@ -14,6 +14,8 @@ versions follow [SemVer](https://semver.org).
 - `name_separator` in the config file sets what goes between the date and the title
   in a note's name. `" -- "` gives `2026-03-14 -- Title.md`, which keeps the date
   apart from titles that already start with one. The default stays a single space.
+  It takes up to 16 bytes, and one that is too long or can't go in a file name stops
+  the run before anything is written.
 
 ### Fixed
 

@@ -37,11 +37,12 @@ def safe_stem(title: str, *, fallback: str = "Untitled", max_bytes: int = MAX_ST
 
 
 def is_safe_fragment(text: str) -> bool:
-    """Whether ``text`` can sit inside a file name unchanged on every platform.
+    """Whether ``text`` has none of the characters ``safe_stem`` removes.
 
     Used for the separator between a note's date and its title: it must keep
-    every character ``safe_stem`` would remove (path separators, Windows-reserved
-    and link-breaking characters, control and invisible characters) out.
+    path separators, Windows-reserved and link-breaking characters, and control
+    and invisible characters out. It checks characters only; the caller limits
+    the length and normalizes the text.
     """
     if not text or _UNSAFE_RE.search(text):
         return False

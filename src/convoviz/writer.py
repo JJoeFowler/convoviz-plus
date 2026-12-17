@@ -49,6 +49,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+from unicodedata import normalize
 from urllib.parse import quote
 
 import orjson
@@ -85,6 +86,9 @@ STATE_DIR = ".convoviz"
 STATE_VERSION = 2
 CONVERSATIONS_DIR = "conversations"
 DEFAULT_NAME_SEPARATOR = " "
+# Room for the date, the title (capped at 120 bytes), a duplicate-name suffix and
+# the folders, inside Windows' 260-character path limit. A policy, not an OS limit.
+MAX_NAME_SEPARATOR_BYTES = 16
 
 
 @dataclass(slots=True)
@@ -235,9 +239,11 @@ def note_path(
 
     The name is the creation date, ``separator``, then the title as it is, even
     when the title itself starts with a date: the name must show the real title.
+    The whole name is NFC-normalized, as titles already are, so separators that
+    look the same give the same name.
     """
     created = local_time(conversation.created, options.timezone)
-    name = f"{created:%Y-%m-%d}{separator}{safe_stem(conversation.title)}.md"
+    name = normalize("NFC", f"{created:%Y-%m-%d}{separator}{safe_stem(conversation.title)}.md")
     if layout == "year":
         return f"{CONVERSATIONS_DIR}/{created:%Y}/{name}"
     if layout == "month":
