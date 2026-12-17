@@ -160,7 +160,7 @@ convoviz ~/Downloads/chatgpt-export.zip -o ~/Notes/ChatGPT
 | `--no-insights` | Skip the charts |
 | `-y` | Don't ask before using the export found in Downloads |
 
-`convoviz config init` creates a settings file for labels, tags, words to leave out of word clouds, and more.
+`convoviz config init` creates a settings file for labels, tags, words to leave out of word clouds, and more. One setting is only there: `name_separator = " -- "` names notes `2026-03-14 -- Title.md`, which keeps the date apart from titles that start with a date of their own. It takes up to 16 bytes (16 plain characters). Changing it renames the notes convoviz manages on the next run; notes you edited or moved keep their names.
 
 ## FAQ
 

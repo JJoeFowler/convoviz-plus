@@ -176,6 +176,18 @@ def test_changing_the_name_separator_renames_only_untouched_notes(run) -> None:
     assert "My notes" in edited.read_text()
 
 
+def test_separators_that_look_the_same_give_the_same_name(run) -> None:
+    # "e" plus a combining acute accent, then the precomposed "é": the name is
+    # normalized, so the second run finds the note already where it belongs.
+    decomposed, precomposed = " e\u0301 ", " \u00e9 "
+    _, out = run([_conv()], name_separator=decomposed)
+
+    report, _ = run([_conv()], name_separator=precomposed)
+
+    assert _notes(out) == ["conversations/2026/2026-01-01 \u00e9 Chat.md"]
+    assert (report.created, report.moved) == (0, 0)
+
+
 def test_non_latin_titles_keep_their_filenames(run) -> None:
     # Issue #64: 0.x reduced titles to ASCII, so Cyrillic ones became "untitled".
     _, out = run([_conv("Синонимы для каталога")])

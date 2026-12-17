@@ -6,13 +6,14 @@ import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, get_args
+from unicodedata import normalize
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import platformdirs
 
 from convoviz.fsnames import is_safe_fragment
 from convoviz.render import Branches, RenderOptions
-from convoviz.writer import DEFAULT_NAME_SEPARATOR, Layout
+from convoviz.writer import DEFAULT_NAME_SEPARATOR, MAX_NAME_SEPARATOR_BYTES, Layout
 
 APP_NAME = "convoviz"
 
@@ -31,8 +32,9 @@ layout = "year"
 
 # What goes between the date and the title in a note's name. " -- " gives
 # "2026-03-14 -- Title.md", which keeps the date apart from titles that start
-# with a date of their own. Changing it renames the notes convoviz manages on the
-# next run; notes you edited or moved keep their names.
+# with a date of their own. Up to 16 bytes, e.g. 16 plain characters. Changing it
+# renames the notes convoviz manages on the next run; notes you edited or moved
+# keep their names.
 name_separator = " "
 
 # Write insights.html (charts of your usage).
@@ -156,7 +158,14 @@ def _from_dict(data: dict[str, Any], path: Path) -> Config:
         if not isinstance(separator, str) or not is_safe_fragment(separator):
             raise fail(
                 'name_separator must be text that can go in a file name, e.g. " -- "'
-                ' (not empty, and none of < > : " / \\ | ? * [ ] # ^)'
+                " (not empty, no control or invisible characters,"
+                ' and none of < > : " / \\ | ? * [ ] # ^)'
+            )
+        separator = normalize("NFC", separator)
+        if len(separator.encode()) > MAX_NAME_SEPARATOR_BYTES:
+            raise fail(
+                f"name_separator must be at most {MAX_NAME_SEPARATOR_BYTES} bytes"
+                " (in UTF-8: a plain character is one, an accented one usually two)"
             )
         config = replace(config, name_separator=separator)
     if "insights" in data:
