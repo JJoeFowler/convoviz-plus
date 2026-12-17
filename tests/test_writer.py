@@ -123,6 +123,33 @@ def test_switching_to_month_layout_moves_only_untouched_notes(run) -> None:
     assert "My notes" in edited.read_text()
 
 
+def test_month_migration_keeps_a_pinned_note_on_the_suffixed_name(run) -> None:
+    # The factory's IDs share their first eight characters, so both "Same" notes
+    # want the suffix "(00000000)", the name the user gave the pinned note.
+    conversations = [_conv("Same", 1), _conv("Same", 2), _conv("Pinned", 3)]
+    _, out = run(conversations)
+    pinned = out / "conversations/2026/01/2026-01-01 Same (00000000).md"
+    pinned.parent.mkdir()
+    (out / "conversations/2026/2026-01-01 Pinned.md").rename(pinned)
+    edited = pinned.read_bytes() + b"\nKeep my edits\n"
+    pinned.write_bytes(edited)
+
+    run(conversations, layout="month")
+    report, _ = run(conversations, layout="month")
+
+    assert pinned.read_bytes() == edited
+    assert _notes(out) == [
+        "conversations/2026/01/2026-01-01 Same (00000000) (2).md",
+        "conversations/2026/01/2026-01-01 Same (00000000).md",
+        "conversations/2026/01/2026-01-01 Same.md",
+    ]
+    entries = json.loads((out / ".convoviz/state.json").read_text())["conversations"]
+    assert len({entry["path"] for entry in entries.values()}) == 3
+    assert entries["00000000-0000-4000-8000-000000000003"]["pinned"]
+    assert (out / "index.md").read_text().count("Same%20%2800000000%29.md)") == 1
+    assert report.moved == 0
+
+
 def test_non_latin_titles_keep_their_filenames(run) -> None:
     # Issue #64: 0.x reduced titles to ASCII, so Cyrillic ones became "untitled".
     _, out = run([_conv("Синонимы для каталога")])
@@ -218,6 +245,23 @@ def test_unrelated_user_file_is_not_overwritten(run, tmp_path: Path) -> None:
     _, out = run([_conv()])
     assert target.read_text() == "mine"
     assert len(_notes(out)) == 2
+
+
+def test_unrelated_user_file_on_the_suffixed_name_is_not_overwritten(run, tmp_path: Path) -> None:
+    # The second "Same" note would take the ID-suffixed name, but the user has a
+    # file there, so it takes the next free numbered name instead.
+    target = tmp_path / "out/conversations/2026/2026-01-01 Same (00000000).md"
+    target.parent.mkdir(parents=True)
+    target.write_text("mine")
+
+    _, out = run([_conv("Same", 1), _conv("Same", 2)])
+
+    assert target.read_text() == "mine"
+    assert _notes(out) == [
+        "conversations/2026/2026-01-01 Same (00000000) (2).md",
+        "conversations/2026/2026-01-01 Same (00000000).md",
+        "conversations/2026/2026-01-01 Same.md",
+    ]
 
 
 def test_corrupt_state_is_ignored(run, tmp_path: Path) -> None:

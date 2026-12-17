@@ -39,6 +39,7 @@ user changed it.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import os
 import re
 import tempfile
@@ -71,7 +72,7 @@ from convoviz.render import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from convoviz.diagnostics import Diagnostics
     from convoviz.load import LoadedExport
@@ -238,6 +239,16 @@ def _with_suffix(path: str, conv_id: str) -> str:
     return f"{stem} ({conv_id.replace('-', '')[:8]}).{ext}"
 
 
+def _candidate_paths(path: str, conv_id: str) -> Iterator[str]:
+    """The names a note may take, in order: preferred, ID-suffixed, then numbered."""
+    yield path
+    suffixed = _with_suffix(path, conv_id)
+    yield suffixed
+    stem, ext = suffixed.rsplit(".", 1)
+    for n in itertools.count(2):
+        yield f"{stem} ({n}).{ext}"
+
+
 class Writer:
     """Writes one export into an output folder."""
 
@@ -333,14 +344,22 @@ class Writer:
             elif conversation.id in self._adopted:
                 path = self._adopted[conversation.id]
             else:
-                path = note_path(conversation, self.layout, self.options)
-                owner = taken.get(path.casefold())
-                existing_file = (self.output / path).exists()
-                if (owner not in (None, conversation.id)) or (owner is None and existing_file):
-                    path = _with_suffix(path, conversation.id)
+                preferred = note_path(conversation, self.layout, self.options)
+                path = next(
+                    candidate
+                    for candidate in _candidate_paths(preferred, conversation.id)
+                    if self._is_free(candidate, conversation.id, taken)
+                )
             taken[path.casefold()] = conversation.id
             claimed[conversation.id] = path
         return claimed
+
+    def _is_free(self, path: str, conv_id: str, taken: dict[str, str]) -> bool:
+        """Whether ``conv_id`` may write ``path``: it owns it, or nothing else is there."""
+        owner = taken.get(path.casefold())
+        if owner is not None:
+            return owner == conv_id
+        return not (self.output / path).exists()
 
     def _write_one(
         self, conversation: Conversation, claimed: dict[str, str], assets: AssetStore
