@@ -49,11 +49,38 @@ class Attachment:
 
 
 @dataclass(frozen=True, slots=True)
+class WebPicture:
+    """A picture from the web that a reply showed. The export has no copy of it."""
+
+    key: str  # tells it from every other picture of the conversation
+    title: str
+    link: str = ""  # Markdown link to the page it comes from
+    address: str | None = None  # the provider's own copy, if the export says where it is
+    several: bool = False  # it may have been more than one
+
+
+@dataclass(frozen=True, slots=True)
+class PictureGroup:
+    """Pictures shown together, and what the text of a block says where they were."""
+
+    text: str
+    pictures: tuple[WebPicture, ...]
+    start: int = 0  # where ``text`` is in the block's text
+    in_table: bool = False  # in a cell of a table, which has to stay on one line
+
+    @property
+    def end(self) -> int:
+        """Just past ``text`` in the block's text."""
+        return self.start + len(self.text)
+
+
+@dataclass(frozen=True, slots=True)
 class TextBlock:
     """Markdown prose. May contain encoded citation markers (see ``CITE_OPEN``)."""
 
     text: str
     sources: tuple[Source, ...] = ()
+    pictures: tuple[PictureGroup, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +89,7 @@ class ReasoningBlock:
 
     text: str
     title: str | None = None
+    pictures: tuple[PictureGroup, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +154,25 @@ class DocumentBlock:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingBlock:
+    """A drawing the assistant made inside its reply.
+
+    ``svg`` is None when it can't be saved as a picture: ``source`` is shown instead.
+    """
+
+    source: str
+    svg: str | None
+    caption: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PagesBlock:
+    """Web pages found for a reply, when it isn't known which one says what."""
+
+    pages: tuple[Source, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class NoticeBlock:
     """A short status line (memory updated, tool error...)."""
 
@@ -141,6 +188,8 @@ Block = (
     | AttachmentBlock
     | FileTextBlock
     | DocumentBlock
+    | DrawingBlock
+    | PagesBlock
     | NoticeBlock
 )
 

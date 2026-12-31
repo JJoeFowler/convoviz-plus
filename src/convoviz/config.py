@@ -43,6 +43,13 @@ insights = true
 # English, French, Spanish, Portuguese, German, Italian and Arabic.
 ignored_words = []
 
+# Download the web pictures that ChatGPT's older replies showed, from OpenAI's copies
+# (images.openai.com). This is the only setting that makes convoviz go online.
+web_pictures = false
+# Folder of chats saved with the browser extension AI Chat Exporter. Web pictures of
+# newer replies, which the export doesn't say where to find, are taken from there.
+# saved_chats = "~/Downloads/AI Chats"
+
 [markdown]
 user_label = "You"
 # Heading of the assistant's turns. Default: its name, "ChatGPT" or "Claude".
@@ -86,6 +93,8 @@ class Config:
     name_separator: str = DEFAULT_NAME_SEPARATOR
     insights: bool = True
     ignored_words: frozenset[str] = frozenset()
+    web_pictures: bool = False
+    saved_chats: Path | None = None
     render: RenderOptions = field(default_factory=RenderOptions)
 
     def with_overrides(self, **changes: Any) -> Config:
@@ -98,7 +107,17 @@ class Config:
         return config
 
 
-_TOP_KEYS = frozenset({"output", "layout", "name_separator", "insights", "ignored_words"})
+_TOP_KEYS = frozenset(
+    {
+        "output",
+        "layout",
+        "name_separator",
+        "insights",
+        "ignored_words",
+        "web_pictures",
+        "saved_chats",
+    }
+)
 _MARKDOWN_KEYS = frozenset(
     {
         "user_label",
@@ -170,6 +189,12 @@ def _from_dict(data: dict[str, Any], path: Path) -> Config:
         config = replace(config, name_separator=separator)
     if "insights" in data:
         config = replace(config, insights=_bool(data["insights"], "insights", fail))
+    if "web_pictures" in data:
+        config = replace(config, web_pictures=_bool(data["web_pictures"], "web_pictures", fail))
+    if "saved_chats" in data:
+        if not isinstance(data["saved_chats"], str) or not data["saved_chats"].strip():
+            raise fail("saved_chats must be a folder path")
+        config = replace(config, saved_chats=Path(data["saved_chats"]).expanduser())
     if "ignored_words" in data:
         words = data["ignored_words"]
         if not isinstance(words, list) or not all(isinstance(w, str) for w in words):

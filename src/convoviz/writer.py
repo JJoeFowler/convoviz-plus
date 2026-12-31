@@ -5,6 +5,8 @@ Layout::
     <output>/
       conversations/2026/2026-03-14 Title.md   (layout "month": conversations/2026/03/…)
                                                (date and title joined by ``name_separator``)
+      conversations/2026/drawings/…   ChatGPT's drawings, beside the notes that show them
+      conversations/2026/web-pictures/…   pictures from the web, if asked for
       attachments/…
       canvas/Title (1a2b3c4d).py   the final version of each ChatGPT Canvas document
       artifacts/Title (1a2b3c4d).html   … and of each Claude artifact or file
@@ -39,15 +41,17 @@ user changed it.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import os
 import re
+import shutil
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 from unicodedata import normalize
 from urllib.parse import quote
@@ -57,6 +61,7 @@ import orjson
 from convoviz.assets import AssetStore
 from convoviz.fsnames import safe_stem
 from convoviz.markdown import escape_inline
+from convoviz.pictures import PICTURES_DIR, WebPictures, picture_identity
 from convoviz.render import (
     ARTIFACTS_DIR,
     CANVAS_DIR,
@@ -64,6 +69,7 @@ from convoviz.render import (
     MEMORY_PAGE,
     PROJECTS_DIR,
     document_files,
+    drawing_files,
     local_time,
     project_doc_paths,
     project_paths,
@@ -208,6 +214,8 @@ class WriteReport:
     kept_files: list[str] = field(default_factory=list)
     # Generated files no longer produced (a renamed document or project), removed.
     removed_files: int = 0
+    # Notes that still name a web picture instead of showing it, when they were asked for.
+    without_pictures: list[str] = field(default_factory=list)
     attachments_copied: int = 0
     attachments_missing: int = 0
     total_notes: int = 0
@@ -217,12 +225,39 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _file_sha(path: Path) -> str:
+    """The digest of a file, which is never whole in memory."""
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _same_content(one: Path, other: Path) -> bool:
+    try:
+        return one.stat().st_size == other.stat().st_size and _file_sha(one) == _file_sha(other)
+    except OSError:
+        return False
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    """What says that two names are one file, or None if there is no such file."""
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_dev, found.st_ino
+
+
+def _atomic_write(path: Path, data: bytes | Path) -> None:
+    """Write ``data``, or a copy of the file it names, so that ``path`` is never half done."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=path.suffix)
     try:
         with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
+            if isinstance(data, Path):
+                with data.open("rb") as file:
+                    shutil.copyfileobj(file, handle)
+            else:
+                handle.write(data)
         Path(tmp).replace(path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -278,8 +313,10 @@ class Writer:
         layout: Layout = "year",
         name_separator: str = DEFAULT_NAME_SEPARATOR,
         force: bool = False,
+        pictures: WebPictures | None = None,
     ) -> None:
         self.output = output
+        self.pictures = pictures or WebPictures(diagnostics)
         self.options = options
         self.diagnostics = diagnostics
         self.layout = layout
@@ -289,6 +326,13 @@ class Writer:
         self.report = WriteReport()
         self._adopted: dict[str, str] = {}
         self._produced: set[str] = set()  # managed files generated this run
+        # What an earlier run wrote, by its name without regard to case.
+        self._recorded = {rel.casefold(): rel for rel in self.state.files}
+        # Where an earlier run put the web pictures of each owner's note.
+        self._picture_places: dict[str, list[PurePosixPath]] = defaultdict(list)
+        for rel, owner in self.state.owners.items():
+            if (folder := PurePosixPath(rel).parent).name == PICTURES_DIR:
+                self._picture_places[owner].append(folder.parent)
         self._owners_done: set[str] = set()  # owners whose files were all generated
 
     def write(
@@ -391,21 +435,33 @@ class Writer:
             self.report.deleted_skipped += 1
             return
 
+        # A note the user edited stays where it is, so what belongs beside it goes there too.
+        edited = previous is not None and not previous.deleted and self._edited(previous)
+        if previous is not None and edited and not self.force:
+            rel = previous.path
+            target = self.output / rel
+
+        missing_before = self.diagnostics.counters["missing_web_pictures"]
+        owner = f"conversation:{conversation.id}"
+        pictures = self._write_pictures(conversation, rel, owner)
+        if self.diagnostics.counters["missing_web_pictures"] > missing_before:
+            self.report.without_pictures.append(rel)
         note = render_conversation(
             conversation,
             self.options,
             lambda a: assets.link_from(target, a),
             lambda path: Path(os.path.relpath(self.output / path, target.parent)).as_posix(),
+            pictures,
         )
-        owner = f"conversation:{conversation.id}"
         for path, document in document_files(conversation).items():
             self._write_managed(path, (document.content.rstrip("\n") + "\n").encode(), owner)
-        self._owners_done.add(owner)
+        for path, drawing in drawing_files(conversation).items():
+            if drawing.svg is not None:
+                beside = (PurePosixPath(rel).parent / path).as_posix()
+                self._write_managed(beside, (drawing.svg + "\n").encode(), owner)
         data = note.text.encode()
         digest = _sha(data)
-        if previous is not None and not previous.deleted:
-            edited = self._edited(previous)
-        else:
+        if previous is None or previous.deleted:
             # An adopted note has no history: any difference may be the user's.
             edited = adopted and _sha(target.read_bytes()) != digest
         canonical = note_path(conversation, self.layout, self.options, self.name_separator)
@@ -419,11 +475,11 @@ class Writer:
             pinned=(previous is not None and previous.pinned) or (adopted and rel != canonical),
         )
         if edited and not self.force:
-            kept_at = previous.path if previous is not None and not previous.deleted else rel
+            # Its files from earlier runs stay as well: the note may still show them.
             if previous is not None and previous.sha256 == digest:
                 self.report.edited_current += 1
             else:
-                self.report.kept_edits.append(kept_at)
+                self.report.kept_edits.append(rel)
             if previous is None:
                 self.state.entries[conversation.id] = entry  # adopt it, edits and all
             return
@@ -453,6 +509,9 @@ class Writer:
             else:
                 self.report.updated += 1
         self.state.entries[conversation.id] = entry
+        # Only now does no note need the files that an earlier run made for it. Had the
+        # note not been written, the old one would still be there, and show them.
+        self._owners_done.add(owner)
 
     def _edited(self, entry: Entry) -> bool:
         path = self.output / entry.path
@@ -468,20 +527,83 @@ class Writer:
         path = self.output / rel
         digest = _sha(data)
         self._produced.add(rel)
+        old = self._last_name(rel, owner)
         if owner:
             self.state.owners[rel] = owner
         else:
             self.state.owners.pop(rel, None)
         if path.exists():
             current = _sha(path.read_bytes())
-            if current != digest and current != self.state.files.get(rel) and not self.force:
+            if current not in (digest, self.state.files.get(old)) and not self.force:
                 self.report.kept_files.append(rel)
                 return
-            if current == digest:
-                self.state.files[rel] = digest
-                return
-        _atomic_write(path, data)
+            self._rename_case(old, rel)
+            if current != digest:
+                _atomic_write(path, data)
+        else:
+            _atomic_write(path, data)
+        if old != rel:
+            # The file has one name now. What was written under the other is gone.
+            self.state.files.pop(old, None)
+            self.state.owners.pop(old, None)
         self.state.files[rel] = digest
+        self._recorded[rel.casefold()] = rel
+
+    def _last_name(self, rel: str, owner: str) -> str:
+        """The name under which convoviz last wrote the file that is now ``rel``."""
+        old = self._recorded.get(rel.casefold(), rel)
+        if rel in self.state.files or self.state.owners.get(old, owner) != owner:
+            return rel
+        # Two names that differ only in case are one file on Windows and macOS, not on Linux.
+        same = _file_identity(self.output / old) == _file_identity(self.output / rel)
+        return old if same else rel
+
+    def _rename_case(self, old: str, new: str) -> None:
+        """Give a file its new name if only the case differs, for a copy of the folder on Linux."""
+        source, target = self.output / old, self.output / new
+        if source.name != target.name and source.name.casefold() == target.name.casefold():
+            with contextlib.suppress(OSError):  # under its old name it can be read here too
+                source.rename(target)
+
+    def _write_pictures(
+        self, conversation: Conversation, note: str, owner: str
+    ) -> dict[str, list[str]]:
+        """Save a note's web pictures beside it; returns their paths from the note.
+
+        A picture may be impossible to get again, so one that is there is never replaced.
+        """
+        folder = PurePosixPath(note).parent
+        earlier = self._picture_places.get(owner, [])
+        places = list(dict.fromkeys(self.output / p for p in [folder, *earlier]))
+        written: dict[str, list[str]] = {}
+        for key, path, source in self.pictures.files(conversation, places):
+            rel = (folder / path).as_posix()
+            try:
+                rel = self._write_picture(rel, source)
+            except OSError as exc:
+                self.diagnostics.warn(f"could not save the web picture {rel}: {exc}")
+                continue
+            self._produced.add(rel)
+            self.state.owners[rel] = owner
+            written.setdefault(key, []).append(PurePosixPath(rel).relative_to(folder).as_posix())
+        return written
+
+    def _write_picture(self, rel: str, data: bytes | Path) -> str:
+        """Save a picture as ``rel``, or under the next free name if another file has that."""
+        path = PurePosixPath(rel)
+        for number in itertools.count(1):
+            name = path if number == 1 else path.with_stem(f"{path.stem} ({number})")
+            target = self.output / name
+            if not target.exists():
+                _atomic_write(target, data)
+                self.state.files[name.as_posix()] = _file_sha(target)
+                break
+            if isinstance(data, Path):
+                if target.is_file() and _same_content(data, target):
+                    break
+            elif target.is_file() and _file_sha(target) == _sha(data):
+                break
+        return name.as_posix()
 
     def _write_account_pages(self, export: LoadedExport) -> list[tuple[str, str]]:
         """Custom instructions, projects and memory; returns (label, path) for the index."""
@@ -491,7 +613,17 @@ class Writer:
         if instructions is not None:
             self._write_managed(INSTRUCTIONS_PAGE, instructions.encode())
             pages.append(("Custom instructions", INSTRUCTIONS_PAGE))
-        for path, project in project_paths(export.projects).items():
+        # A project that is no longer in the export may have had the name of one that is. Its
+        # documents keep that name for it too, even if its note is gone.
+        present = {f"project:{project.id}" for project in export.projects}
+        taken = {
+            name if inside else name.removesuffix(".md")
+            for rel, owner in self.state.owners.items()
+            if owner.startswith("project:") and owner not in present
+            if rel.startswith(f"{PROJECTS_DIR}/") and (self.output / rel).exists()
+            for name, inside, _ in [rel.removeprefix(f"{PROJECTS_DIR}/").partition("/")]
+        }
+        for path, project in project_paths(export.projects, taken).items():
             owner = f"project:{project.id}"
             docs = project_doc_paths(path, project)
             for doc, doc_path in zip(project.docs, docs, strict=True):
@@ -510,16 +642,42 @@ class Writer:
 
         Only owners handled in this run are considered, so a conversation missing
         from a partial export keeps its files. A file the user changed is kept
-        (and forgotten); folders left empty are removed.
+        (and forgotten); folders left empty are removed. A web picture is removed only when
+        the same one was saved elsewhere: there may be no other copy in the world.
+
+        A new name that differs only in its case is the same file on Windows and macOS, as
+        is one in a folder that a link leads to. Such a file stays, under its new name.
         """
+        files: dict[tuple[int, int], str] = {}
+        if any(
+            o in self._owners_done and r not in self._produced for r, o in self.state.owners.items()
+        ):
+            for rel in self._produced:
+                if (identity := _file_identity(self.output / rel)) is not None:
+                    files[identity] = rel
+        copies: dict[tuple[str, str | None], list[str]] = defaultdict(list)
+        for rel in self._produced:
+            if (path := PurePosixPath(rel)).parent.name == PICTURES_DIR:
+                copies[self.state.owners.get(rel, ""), picture_identity(path)].append(rel)
         for rel, owner in list(self.state.owners.items()):
             if owner not in self._owners_done or rel in self._produced:
                 continue
             path = self.output / rel
+            if (new := files.get(_file_identity(path) or (0, 0))) is not None:
+                recorded = self.state.files.pop(rel, None)
+                if recorded is not None:
+                    self.state.files.setdefault(new, recorded)
+                self._rename_case(rel, new)
+                del self.state.owners[rel]
+                continue
+            if path.parent.name == PICTURES_DIR and path.exists():
+                same = copies[owner, picture_identity(path)]
+                if not any(_same_content(path, self.output / other) for other in same):
+                    continue
             recorded = self.state.files.pop(rel, None)
             del self.state.owners[rel]
             try:
-                if not path.is_file() or _sha(path.read_bytes()) != recorded:
+                if not path.is_file() or _file_sha(path) != recorded:
                     continue
                 path.unlink()
             except OSError as exc:

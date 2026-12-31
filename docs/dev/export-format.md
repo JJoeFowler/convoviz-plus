@@ -92,7 +92,13 @@ and Nexus, med confidence):
   convoviz writes a table. `code_block` widgets already have their Markdown in
   the text.
 - `image_group`/`image_v2` carry `images[].image_result` (`title`, `url`,
-  `content_url`). convoviz links the pages and never embeds remote images.
+  `content_url`, `thumbnail_url`). In the December 2026 export they have no
+  `matched_text` or index: the text has one `image_group` or `i` marker for each, in the
+  same order. convoviz links the pages. With `--web-pictures` it downloads the copies on
+  `images.openai.com` (`pictures.py`), and never contacts another host.
+- `<AsyncImage query="…"/>` or `ref="turn0image1"` in replies with layout components has no
+  address anywhere in the export. `--saved-chats` finds the reply with all the
+  same words in a saved chat, and takes the picture at the same place in it.
 - `products{"selections": [["turn0product1", "Name"], …]}` markers mark a
   shopping carousel. The reference's `products[]` has `cite`, `title`, `price`,
   `featured_tag` and `merchants`, and the two match on the `productN` suffix.
@@ -120,7 +126,18 @@ and Nexus, med confidence):
 - `metadata.model_dil_v2.fallbackMarkdown`: interactive replies keep widget
   markup (`<box>`, `DIL.useState(…)`) in `parts` and their Markdown version
   here, with `<escape>x</escape>` around literal characters. The Markdown is
-  used.
+  used. It usually leaves out the reply's drawings: `<svg>` in the markup,
+  written as JSX with Svelte-style blocks (`{#each [1,2] as x}`, `cx={x}`) and
+  often followed by a `<caption>`
+  ([ai-chat-exporter](https://github.com/nikolaylosev/ai-chat-exporter/blob/main/docs/platforms-chatgpt.md),
+  Dec 15). convoviz puts each one back after the paragraph that came before it.
+- Many interactive replies have no `fallbackMarkdown`: none of about 1,250 in an
+  export of Dec 16. Their markup is turned into Markdown (`chatgpt/layout.py`).
+  Components are written `<box gap={2}>`, `<Entity value="…"/>`,
+  `<WritingBlock variant="email">`; attribute values can hold `>` and nested braces.
+  Sources are `<Cite ref="turn0search3"/>` or `<Cite refs={["turn0search3"]}/>`, but the
+  entries in `search_result_groups` no longer have a `ref_id`, so the pages found are
+  listed after the reply instead.
 - `metadata.reasoning_title` names reasoning steps, and `finished_duration_sec`
   sits on `reasoning_recap`. Neither is used: the recap text already says
   "Thought for 12s".

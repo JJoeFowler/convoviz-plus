@@ -7,13 +7,14 @@ from typing import TYPE_CHECKING
 import pytest
 from factory import BASE_TIME, PNG_1PX, ClaudeBuilder, ConversationBuilder, tool_use, write_export
 
+from convoviz import writer as writer_module
 from convoviz.assets import sniff_extension
 from convoviz.chatgpt.files import AssetIndex
 from convoviz.claude import parse_conversation as parse_claude
 from convoviz.diagnostics import Diagnostics
 from convoviz.load import LoadedExport
 from convoviz.model import Project, ProjectDoc
-from convoviz.render import RenderOptions
+from convoviz.render import RenderOptions, project_paths
 from convoviz.writer import Writer, WriteReport
 
 if TYPE_CHECKING:
@@ -562,3 +563,150 @@ def test_outdated_files_are_kept_when_edited_or_not_in_this_export(tmp_path: Pat
     report = _write_claude(out, [_artifact_chat("New title")])
     assert old.read_text() == "mine\n"
     assert report.removed_files == 0
+
+
+_DRAWING = '<svg viewBox="0 0 9 9"><rect width="{}" height="9"/></svg>'
+
+
+def _drawn(width: int | None) -> dict:
+    b = ConversationBuilder(title="Drawn", conversation_id="1a2b3c4d-0000-4000-8000-000000000001")
+    b.user("draw")
+    drawing = "" if width is None else _DRAWING.format(width)
+    b.assistant(f"Here:\n\n{drawing}\n\nDone.")
+    return b.build()
+
+
+def _drawings(out: Path) -> list[Path]:
+    return sorted(out.rglob("drawings/*.svg"))
+
+
+def test_an_edited_note_keeps_its_drawings(run) -> None:
+    _, out = run([_drawn(1)])
+    (note,) = (out / "conversations").rglob("*.md")
+    (drawing,) = _drawings(out)
+    note.write_text(note.read_text(encoding="utf-8") + "mine\n", encoding="utf-8")
+
+    # In another layout the note would be elsewhere, but it stays, and so must its drawing.
+    run([_drawn(1)], layout="month")
+    assert note.exists()
+    assert _drawings(out) == [drawing]
+
+    # The note still shows the first drawing when the reply has another.
+    run([_drawn(2)], layout="month")
+    assert drawing in _drawings(out)
+    assert {path.parent for path in _drawings(out)} == {drawing.parent}
+
+
+@pytest.mark.parametrize("later", [2, None], ids=["changed", "removed"])
+def test_an_edited_note_keeps_a_drawing_that_a_later_export_lacks(run, later: int | None) -> None:
+    _, out = run([_drawn(1)])
+    (note,) = (out / "conversations").rglob("*.md")
+    (drawing,) = _drawings(out)
+    source = drawing.read_bytes()
+    edited = note.read_text(encoding="utf-8") + "mine\n"
+    note.write_text(edited, encoding="utf-8")
+
+    report, _ = run([_drawn(later)])
+    assert report.kept_edits == [note.relative_to(out).as_posix()]
+    assert note.read_text(encoding="utf-8") == edited
+    assert drawing.read_bytes() == source  # the edited note still shows it
+
+    # Once the note is replaced, nothing shows the old drawing any more.
+    run([_drawn(later)], force=True)
+    assert not drawing.exists()
+
+
+def test_a_note_that_cannot_be_written_keeps_its_drawings(run, monkeypatch) -> None:
+    _, out = run([_drawn(1)])
+    (note,) = (out / "conversations").rglob("*.md")
+    (drawing,) = _drawings(out)
+    write = writer_module._atomic_write
+
+    def locked(path: Path, data: bytes) -> None:
+        if path.suffix == ".md" and "conversations" in path.parts:
+            raise PermissionError("locked")
+        write(path, data)
+
+    monkeypatch.setattr(writer_module, "_atomic_write", locked)
+    run([_drawn(1)], layout="month")
+    assert note.exists()
+    assert drawing.exists()
+
+    monkeypatch.undo()
+    run([_drawn(1)], layout="month")
+    assert not note.exists()
+    assert not drawing.exists()  # both were moved
+    assert len(_drawings(out)) == 1
+
+
+def test_a_document_renamed_only_in_case_is_kept_and_updated(run) -> None:
+    def canvas(name: str, code: str) -> dict:
+        builder = ConversationBuilder(conversation_id="1a2b3c4d-0000-4000-8000-000000000001")
+        builder.user("write a tool")
+        document = json.dumps({"name": name, "type": "code/python", "content": code})
+        content = {"content_type": "code", "text": document}
+        builder.add("assistant", content, recipient="canmore.create_textdoc")
+        return builder.build()
+
+    run([canvas("Tool", "a = 1")])
+    for code in ("a = 1", "a = 2"):
+        report, out = run([canvas("tool", code)])
+        (saved,) = (out / "canvas").iterdir()
+        assert saved.name.startswith("tool")
+        assert saved.read_text(encoding="utf-8") == f"{code}\n"
+        assert report.kept_files == []
+
+
+def test_a_file_of_another_owner_is_not_taken_over(tmp_path: Path) -> None:
+    def project(number: int, name: str, text: str) -> Project:
+        return Project(f"{number}" * 8, name, docs=(ProjectDoc("spec.txt", text),))
+
+    out = tmp_path / "out"
+    _write_claude(out, [], [project(1, "Work", "the only copy")])
+    for name in ("work", "Work"):
+        _write_claude(out, [], [project(2, name, "another")])
+        texts = {p.read_text(encoding="utf-8").strip() for p in out.rglob("spec*.txt")}
+        assert "the only copy" in texts
+
+
+@pytest.mark.parametrize("name", ["Work", "Work.md", "v1.2"])
+def test_the_documents_of_an_archived_project_are_kept_without_its_note(
+    tmp_path: Path, name: str
+) -> None:
+    def project(identity: str, text: str) -> Project:
+        return Project(identity, name, docs=(ProjectDoc("spec.txt", text),))
+
+    out = tmp_path / "out"
+    _write_claude(out, [], [project("1" * 8, "the only copy")])
+    (out / f"projects/{name}.md").unlink()
+    _write_claude(out, [], [project("2" * 8, "another")])
+    documents = out / "projects"
+    assert (documents / name / "spec.txt").read_text(encoding="utf-8") == "the only copy\n"
+    made = documents / f"{name} (22222222)" / "spec.txt"
+    assert made.read_text(encoding="utf-8") == "another\n"
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test_a_project_is_not_called_like_the_note_of_another(
+    tmp_path: Path, *, together: bool
+) -> None:
+    first, second = (
+        Project(str(n) * 8, name, docs=(ProjectDoc("spec.txt", name),))
+        for n, name in enumerate(["plan", "plan.md"])
+    )
+    out = tmp_path / "out"
+    _write_claude(out, [], [first])
+    _write_claude(out, [], [first, second] if together else [second])
+    texts = {p.read_text(encoding="utf-8").strip() for p in out.rglob("spec.txt")}
+    assert texts == {"plan", "plan.md"}
+
+
+def test_the_name_made_for_a_project_is_not_taken_either() -> None:
+    first, second = (Project(f"{n * 8}-{n}", "Work") for n in "12")
+    literal = Project("3", "work (22222222)")
+    paths = project_paths([literal, second, first], ["Work (11111111)"])
+    assert {path: project.id for path, project in paths.items()} == {
+        "projects/Work (11111111) (2).md": first.id,
+        "projects/Work (22222222) (2).md": second.id,
+        "projects/work (22222222).md": literal.id,
+    }

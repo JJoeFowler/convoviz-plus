@@ -14,7 +14,11 @@ _ATTRIBUTE_RE = re.compile(r'([A-Za-z_][\w-]*)\s*=\s*"([^"]*)"')
 # Links to files in the code-interpreter sandbox can't work outside ChatGPT.
 _SANDBOX_LINK_RE = re.compile(r"\[([^\]\n]+)\]\(sandbox:[^)\s]+\)")
 
+# A link whose address was looked up while the reply was shown, which the export lacks.
+_LOOKED_UP_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(\{turn\d+[\w.]*\}\)")
+
 _VARIANTS = {
+    "chat_message": "Message",
     "document": "Document",
     "email": "Email",
     "social_post": "Social post",
@@ -29,6 +33,11 @@ class Directive:
     label: str
     title: str
     body: str
+
+
+def draft_label(variant: str) -> str:
+    """What a draft is called in the note."""
+    return _VARIANTS.get(variant, "Canvas")
 
 
 def split_directives(text: str) -> list[str | Directive]:
@@ -46,7 +55,7 @@ def split_directives(text: str) -> list[str | Directive]:
     def finish() -> None:
         name, attributes = header
         attrs = dict(_ATTRIBUTE_RE.findall(attributes))
-        label = _VARIANTS.get(attrs.get("variant", ""), "Canvas") if name == "writing" else "Canvas"
+        label = draft_label(attrs.get("variant", "")) if name == "writing" else "Canvas"
         title = attrs.get("subject") or attrs.get("title") or ""
         out.append(Directive(label, title, "".join(body or []).strip("\n")))
 
@@ -77,4 +86,6 @@ def clean_assistant_text(text: str) -> str:
     """Remove UI-only syntax that would render as noise outside ChatGPT."""
     if "sandbox:" in text:
         text = map_prose(text, lambda s: _SANDBOX_LINK_RE.sub(r"`\1`", s))
+    if "]({turn" in text:
+        text = map_prose(text, lambda s: _LOOKED_UP_LINK_RE.sub(r"\1", s))
     return text

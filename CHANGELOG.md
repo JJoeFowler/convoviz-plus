@@ -16,12 +16,43 @@ versions follow [SemVer](https://semver.org).
   apart from titles that already start with one. The default stays a single space.
   It takes up to 16 bytes, and one that is too long or can't go in a file name stops
   the run before anything is written.
+- Drawings in ChatGPT's interactive replies, which were left out, are saved as SVG
+  pictures in a `drawings` folder beside the note and shown where they were, with their
+  captions. One that can't be converted, or that could run a script or load something
+  when opened, is kept as its source in a folded block. This adds a dependency,
+  [genui-svg-render](https://github.com/JJoeFowler/genui-svg-render), which has none of
+  its own.
+- Replies that ChatGPT wrote with layout components (`<box>`, `<text>`, `<table-row>`,
+  `<Entity value="…"/>`) and that have no Markdown version in the export are turned into
+  Markdown. Notes used to show the tags. Tables, titles, captions, lists, links, code
+  and charts keep their form; a map or a picture from the web is named where it was, and
+  a part that computes what it shows is kept as its source in a folded block.
+- When the export no longer says which web page a `<Cite>` tag means, the pages found
+  for the reply are listed after it in a folded block.
+- Pictures from the web that ChatGPT showed can be put in the notes. They are off by
+  default. `--web-pictures` downloads those of older replies from OpenAI's copies
+  (`images.openai.com`), and contacts no other site. `--saved-chats FOLDER` takes those of
+  newer replies, which the export doesn't say where to find, from chats saved with the
+  browser extension AI Chat Exporter, if the whole reply is the same there. They are
+  saved in a `web-pictures` folder beside the note, and kept when the address stops
+  working or a later export no longer has them.
 
 ### Fixed
 
+- Code in a ChatGPT reply is never changed by the cleanups meant for its text, such as
+  the removal of old citation marks.
+- A note you edited stays where it is when the layout changes, and so do the files beside
+  it. They are also kept when a note can't be written.
+- Progress notes in ChatGPT's reasoning keep their drawings and the pages they found.
+- Lists of web pictures in a ChatGPT export that gives no position for them were left out.
+  They are now put at the reply's picture markers, as links to the pages.
 - A note that has to take a distinct name, because another chat on the same day has
   the same title, no longer overwrites a file already on that name: one of your own,
   or a note you moved there. It takes the next free name, `Title (1a2b3c4d) (2).md`.
+- A document from ChatGPT's canvas, or another file beside a note, whose name changed only
+  in its case is kept and updated. On Windows and macOS it was deleted.
+- A project no longer takes over the note and files of another one with the same name that
+  the new export doesn't have. Its documents are kept even if you removed its note.
 
 ## 2.0.1 — 2026-11
 

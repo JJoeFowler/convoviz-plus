@@ -38,6 +38,7 @@ from convoviz.config import (
 from convoviz.diagnostics import Diagnostics
 from convoviz.insights import render_insights
 from convoviz.load import load_export
+from convoviz.pictures import WebPictures
 from convoviz.render import Branches  # noqa: TC001 - cyclopts reads annotations at runtime
 from convoviz.source import (
     ExportSource,
@@ -94,6 +95,8 @@ def convert(
     branches: Branches | None = None,
     timezone: str | None = None,
     insights: bool | None = None,
+    web_pictures: bool | None = None,
+    saved_chats: Path | None = None,
     force: Annotated[bool, Parameter(negative="", show_default=False)] = False,
     yes: Annotated[bool, Parameter(name=["--yes", "-y"], negative="", show_default=False)] = False,
     quiet: Annotated[
@@ -129,6 +132,12 @@ def convert(
         IANA time zone for dates (e.g. Europe/Paris). Default: this computer's.
     insights
         Write insights.html with charts of your usage.
+    web_pictures
+        Download the web pictures that ChatGPT's older replies showed, from
+        OpenAI's copies. Nothing else makes convoviz go online.
+    saved_chats
+        Folder of chats saved with the browser extension AI Chat Exporter, to take
+        the web pictures of newer replies from.
     force
         Overwrite notes and files you edited since the last run, and recreate
         notes you deleted.
@@ -147,10 +156,13 @@ def convert(
             output=output.expanduser() if output else None,
             layout=layout,
             insights=insights,
+            web_pictures=web_pictures,
+            saved_chats=saved_chats.expanduser() if saved_chats else None,
             branches=branches,
             timezone=parse_timezone(timezone) if timezone else None,
         )
         _check_output(settings.output)
+        _check_saved_chats(settings.saved_chats)
         paths = _resolve_inputs(exports, assume_yes=yes, quiet=quiet)
         return _run(paths, settings, force=force, quiet=quiet)
     except (UsageError, SourceError, ConfigError) as exc:
@@ -339,6 +351,11 @@ def _check_output(output: Path) -> None:
         raise UsageError(f"The output {output} is a file; pass a folder.")
 
 
+def _check_saved_chats(folder: Path | None) -> None:
+    if folder is not None and not folder.is_dir():
+        raise UsageError(f"There is no folder {folder} to take saved chats from.")
+
+
 def _age(path: Path) -> str:
     seconds = max(0.0, time.time() - path.stat().st_mtime)
     if seconds < 90:
@@ -382,6 +399,9 @@ def _run(paths: list[Path], settings: Config, *, force: bool, quiet: bool) -> in
             layout=settings.layout,
             name_separator=settings.name_separator,
             force=force,
+            pictures=WebPictures(
+                diagnostics, online=settings.web_pictures, saved_chats=settings.saved_chats
+            ),
         )
         progress = Progress(
             TextColumn("Writing notes"),
@@ -433,6 +453,7 @@ def _summary(
         files.append(f"{_plural(missing, 'attachment')} not in the export")
     if files:
         say("  " + " · ".join(files))
+    _picture_summary(say, report, diagnostics)
     if report.kept_edits:
         say(
             f"  [yellow]{_plural(len(report.kept_edits), 'note')} you edited "
@@ -482,6 +503,21 @@ def _summary(
             "  [dim]If something looks wrong, run `convoviz inspect --json` and share "
             f"the output (it contains no personal data) at {ISSUES_URL}[/]"
         )
+
+
+def _picture_summary(
+    say: Callable[[str], None], report: WriteReport, diagnostics: Diagnostics
+) -> None:
+    shown, missing = (diagnostics.counters[k] for k in ("web_pictures", "missing_web_pictures"))
+    if shown:
+        say(f"  {_plural(shown, 'web picture')} shown")
+    if missing:
+        notes = report.without_pictures
+        say(f"  [dim]{_plural(missing, 'web picture')} not available, in:[/]")
+        for path in notes[:10]:
+            say(f"    [dim]{escape(path)}[/]")
+        if len(notes) > 10:
+            say(f"    [dim]… and {len(notes) - 10} more[/]")
 
 
 def _messages(say: Callable[[str], None], label: str, messages: list[str], limit: int) -> None:

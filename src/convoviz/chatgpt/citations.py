@@ -22,8 +22,18 @@ from typing import TYPE_CHECKING, Any
 
 import orjson
 
-from convoviz.markdown import link_url, split_fenced
-from convoviz.model import CITE_CLOSE, CITE_OPEN, Source, TextBlock
+from convoviz.chatgpt.literals import (
+    LiteralRanges,
+    Pieces,
+    expanded,
+    hold_literals,
+    take_pictures,
+    without_marks_after_code,
+    without_strays,
+)
+from convoviz.markdown import link_url, map_prose, split_fenced
+from convoviz.model import CITE_CLOSE, CITE_OPEN, PictureGroup, Source, TextBlock, WebPicture
+from convoviz.pictures import is_picture_address
 
 if TYPE_CHECKING:
     from convoviz.diagnostics import Diagnostics
@@ -32,9 +42,11 @@ _OPEN, _SEP, _CLOSE = "\ue200", "\ue202", "\ue201"
 # Each segment is one separator plus non-separators, so a match splits only one way
 # (no catastrophic backtracking on long runs of separators).
 _MARKER_RE = re.compile(r"\ue200([A-Za-z_]+)((?:\ue202[^\ue200\ue201\ue202]*)*)\ue201")
-_PUA_RE = re.compile(r"[\ue200-\ue2ff]")
+_PUA_RE = re.compile(r"[\ue200-\ue2ef]")  # those after it are the marks of ``literals``
 _BARE_CITE_RE = re.compile(r"cite(?:turn\d+[a-z_]+\d+(?:L\d+-L\d+)?)+")
 _LEGACY_PLACEHOLDER_RE = re.compile(r"【\d+(?:†[^】]{0,80})?】")
+_ANY_MARKER_RE = re.compile(r"[\ue200-\ue2ff【]")
+_CITE_TAG_RE = re.compile(r"<Cite\s+refs?=([^<>]*?)/>")
 _TOKEN_RE = re.compile(r"turn\d+[a-z_]+\d+")
 
 # content_references types whose span renders as nothing.
@@ -80,16 +92,32 @@ class _Sources:
         return CITE_OPEN + ",".join(map(str, ids)) + CITE_CLOSE
 
 
+_PICTURE_TYPES = ("image_group", "image_v2")
+_PICTURE_MARKERS = ("image_group", "i")
+
+
 def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> TextBlock:
     """Replace citation markers in assistant ``text`` using message ``meta``."""
+    pieces = Pieces()
+    block = resolve_citations(text, meta, diagnostics, pieces)
+    text, pictures = take_pictures(expanded(block.text, pieces, as_source=True), pieces, "")
+    return TextBlock(text, block.sources, pictures)
+
+
+def resolve_citations(
+    text: str, meta: dict[str, Any], diagnostics: Diagnostics, pieces: Pieces
+) -> TextBlock:
+    """Like :func:`render_text`, but the code and the web pictures stay in ``pieces``."""
     if not text:
         return TextBlock(text)
     sources = _Sources()
-    text = text.replace("\ue203", "").replace("\ue204", "")
-
+    # The numbers below count from the start of the reply as it was written, so until they
+    # are used no character may go, and nothing can be set aside.
     refs = meta.get("content_references")
     if isinstance(refs, list) and refs:
-        text = _apply_spans(text, _content_reference_spans(text, refs, sources, diagnostics))
+        spans = _content_reference_spans(text, refs, sources, diagnostics, pieces)
+        text = _apply_spans(text, spans)
+        text = _place_pictures(text, refs, pieces)
         footnote = _footnote_sources(refs)
     else:
         footnote = []
@@ -98,18 +126,56 @@ def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> Te
     if isinstance(legacy, list) and legacy:
         text = _apply_spans(text, _legacy_spans(text, legacy, sources))
 
+    text = _without_highlights(without_strays(text))
     if _OPEN in text:
         lookup = _search_result_lookup(meta)
         products = _product_lookup(refs if isinstance(refs, list) else [])
         text = _MARKER_RE.sub(lambda m: _render_marker(m, lookup, products, sources), text)
 
-    text = _LEGACY_PLACEHOLDER_RE.sub("", text)
-    text = _BARE_CITE_RE.sub("", text)
-    text = _PUA_RE.sub("", text)
+    # A private-use character is never part of code. All that comes after this is about
+    # ordinary text only.
+    text = without_marks_after_code(_PUA_RE.sub("", text))
+    text = hold_literals(text, pieces)
+
+    if "<Cite" in text:
+        lookup = _search_result_lookup(meta)
+
+        def cite(match: re.Match[str]) -> str:
+            tokens = _TOKEN_RE.findall(match[1])
+            # An unresolved tag stays, and is dropped with the rest of the layout.
+            return sources.marker([lookup[t] for t in tokens if t in lookup]) or match[0]
+
+        text = map_prose(text, lambda segment: _CITE_TAG_RE.sub(cite, segment))
+
+    text = map_prose(text, lambda s: _BARE_CITE_RE.sub("", _LEGACY_PLACEHOLDER_RE.sub("", s)))
     text = _tidy_blank_lines(_collapse_repeats(text))
     if uncited := [f for f in footnote if not sources.known(f)]:
         text = text.rstrip() + "\n\nSources: " + sources.marker(uncited)
     return TextBlock(text, tuple(sources.items))
+
+
+def pages_found(text: str, meta: dict[str, Any]) -> tuple[Source, ...]:
+    """The pages of a reply whose ``<Cite>`` tags can't be matched to one of them.
+
+    The 2026 export lists the pages a reply's search found, but no longer says which one
+    a tag such as ``turn0search3`` means.
+    """
+    tags: list[str] = []
+    if "<Cite" in text:
+        text = hold_literals(without_strays(text), Pieces())
+        map_prose(text, lambda prose: tags.extend(_CITE_TAG_RE.findall(prose)) or prose)
+    lookup = _search_result_lookup(meta) if tags else {}
+    if not any(token not in lookup for tag in tags for token in _TOKEN_RE.findall(tag)):
+        return ()
+    found: dict[str, Source] = {}
+    groups = meta.get("search_result_groups")
+    for group in groups if isinstance(groups, list) else ():
+        entries = group.get("entries") if isinstance(group, dict) else None
+        for entry in entries if isinstance(entries, list) else ():
+            source = _source(entry) if isinstance(entry, dict) else None
+            if source and source.url:
+                found.setdefault(source.url, source)
+    return tuple(found.values())
 
 
 # --------------------------------------------------------------------------- spans
@@ -126,8 +192,18 @@ def _apply_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
     return text
 
 
+def _without_highlights(text: str) -> str:
+    """The text without the two characters that only mark a part of it."""
+    return text.replace("\ue203", "").replace("\ue204", "")
+
+
+def _is_quoted(text: str, span: tuple[int, int], code: LiteralRanges) -> bool:
+    """Whether the span is ordinary text in code. A marker there is no part of the code."""
+    return span[0] in code and not _ANY_MARKER_RE.search(text, *span)
+
+
 def _locate(
-    text: str, start: Any, end: Any, matched: str | None, taken: set[int]
+    text: str, start: Any, end: Any, matched: str | None, taken: set[int], code: LiteralRanges
 ) -> tuple[int, int] | None:
     """Find a reference's span, tolerating code-point vs UTF-16 index units."""
     if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end:
@@ -145,7 +221,9 @@ def _locate(
             return cp_start, cp_end
     if matched:
         position = text.find(matched)
-        while position >= 0 and position in taken:
+        while position >= 0 and (
+            position in taken or _is_quoted(text, (position, position + len(matched)), code)
+        ):
             position = text.find(matched, position + 1)
         if position >= 0:
             return position, position + len(matched)
@@ -162,8 +240,9 @@ def _utf16_to_codepoints(text: str, index: int) -> int | None:
 
 
 def _content_reference_spans(
-    text: str, refs: list[Any], sources: _Sources, diagnostics: Diagnostics
+    text: str, refs: list[Any], sources: _Sources, diagnostics: Diagnostics, pieces: Pieces
 ) -> list[tuple[int, int, str]]:
+    code = LiteralRanges(text)
     spans: list[tuple[int, int, str]] = []
     taken: set[int] = set()
     for ref in refs:
@@ -172,11 +251,11 @@ def _content_reference_spans(
         matched = ref.get("matched_text") if isinstance(ref.get("matched_text"), str) else None
         if not matched and not isinstance(ref.get("start_idx"), int):
             continue
-        location = _locate(text, ref.get("start_idx"), ref.get("end_idx"), matched, taken)
-        if location is None:
+        location = _locate(text, ref.get("start_idx"), ref.get("end_idx"), matched, taken, code)
+        if location is None or _is_quoted(text, location, code):
             continue
         replacement = _content_reference_replacement(
-            ref, text[location[0] : location[1]], sources, diagnostics
+            ref, text[location[0] : location[1]], sources, diagnostics, pieces
         )
         if replacement is None:
             continue  # leave the span for the marker pass
@@ -186,18 +265,18 @@ def _content_reference_spans(
 
 
 def _content_reference_replacement(
-    ref: dict[str, Any], span: str, sources: _Sources, diagnostics: Diagnostics
+    ref: dict[str, Any], span: str, sources: _Sources, diagnostics: Diagnostics, pieces: Pieces
 ) -> str | None:
     raw_kind = ref.get("type")
     kind = raw_kind if isinstance(raw_kind, str) else ""
     if kind in _DROP_TYPES:
         return ""
-    if kind in ("image_group", "image_v2"):
-        return _image_links(ref)
+    if kind in _PICTURE_TYPES:
+        return _image_links(ref, pieces)
     if kind == "client_defined_widget":
         data = ref["data"] if isinstance(ref.get("data"), dict) else {}
         if data.get("widget_type") == "charts_widget_v2":
-            return _chart_table(data.get("content"))
+            return chart_table(data.get("content"))
         widget = data.get("widget_type")
         if widget == "code_block":
             return None  # the text already holds the code's Markdown
@@ -245,7 +324,7 @@ def _sources_from_items(ref: dict[str, Any]) -> list[Source]:
     found = [s for s in found if s.url or s.title]
     if not found and isinstance(ref.get("safe_urls"), list):
         # Product references keep their links here only.
-        found = [Source(url, None) for u in ref["safe_urls"] if (url := _clean_url(_text(u)))]
+        found = [Source(url, None) for u in ref["safe_urls"] if (url := clean_url(_text(u)))]
     return found
 
 
@@ -262,31 +341,80 @@ def _footnote_sources(refs: list[Any]) -> list[Source]:
     return found
 
 
-def _image_links(ref: dict[str, Any]) -> str:
+def _place_pictures(text: str, refs: list[Any], pieces: Pieces) -> str:
+    """Put the picture lists that don't say where they belong at the text's picture markers.
+
+    The 2026 export gives no position for them, but has as many as there are markers, in
+    the same order. With any other number, none is placed.
+    """
+    lists = [
+        ref
+        for ref in refs
+        if isinstance(ref, dict)
+        and ref.get("type") in _PICTURE_TYPES
+        and not ref.get("matched_text")
+        and not isinstance(ref.get("start_idx"), int)
+    ]
+    markers = [m for m in _MARKER_RE.finditer(text) if m[1] in _PICTURE_MARKERS] if lists else []
+    if len(markers) != len(lists):
+        return text
+    pairs = zip(markers, lists, strict=True)
+    return _apply_spans(text, [(m.start(), m.end(), _image_links(ref, pieces)) for m, ref in pairs])
+
+
+def _image_links(ref: dict[str, Any], pieces: Pieces) -> str:
     """Image search results become links to the pages they come from."""
+    group = _picture_group(ref)
+    return f"\n\n{pieces.named(group)}\n\n" if group.pictures else ""
+
+
+def _picture_group(ref: dict[str, Any]) -> PictureGroup:
     images = ref.get("images")
-    links: list[str] = []
+    pictures: list[WebPicture] = []
     for entry in images if isinstance(images, list) else ():
         if not isinstance(entry, dict):
             continue
         image = entry.get("image_result") if isinstance(entry.get("image_result"), dict) else entry
-        url = _clean_url(_text(image.get("url")) or _text(image.get("content_url")))
+        url = clean_url(_text(image.get("url")) or _text(image.get("content_url")))
         if url:
             title = _text(image.get("title")) or "Image"
-            links.append(f"- [{_link_text(title)}](<{url}>)")
-    return "\n\n" + "\n".join(links) + "\n\n" if links else ""
+            # OpenAI's copy, large or else small. The page's own picture is never fetched.
+            addresses = (_text(image.get(key)) for key in ("content_url", "thumbnail_url"))
+            address = next((a for a in addresses if a and is_picture_address(a)), None)
+            link = f"[{_link_text(title)}](<{url}>)"
+            pictures.append(WebPicture(address or url, title, link, address))
+    return PictureGroup("\n".join(f"- {p.link}" for p in pictures), tuple(pictures))
 
 
-def _chart_table(chart: Any) -> str:
+def _chart_columns(
+    chart: dict[str, Any], rows: list[dict[str, Any]]
+) -> tuple[str, list[dict[str, Any]]]:
+    """What a chart's rows are named by, and its columns of values; empty without any data."""
+    keys = list(dict.fromkeys(key for row in rows for key in row if isinstance(key, str)))
+    series = chart.get("series")
+    columns = [
+        s
+        for s in (series if isinstance(series, list) else ())
+        if isinstance(s, dict) and isinstance(s.get("dataKey"), str)
+    ]
+    # A pie names its slices and their sizes by other keys, and may do so only there.
+    size = chart.get("valueKey")
+    if size in keys and all(c["dataKey"] != size for c in columns):
+        columns.append({"dataKey": size})
+    x_key = next((k for name in ("xKey", "nameKey") if (k := chart.get(name)) in keys), None)
+    if x_key is not None and any(c["dataKey"] in keys for c in columns):
+        return x_key, columns
+    # Any other kind of chart: all the data there is.
+    return (keys[0], [{"dataKey": key} for key in keys[1:]]) if keys else ("", [])
+
+
+def chart_table(chart: Any) -> str:
     """A chart widget becomes its description and a table of its data."""
-    if not isinstance(chart, dict):
+    if not isinstance(chart, dict) or not isinstance(data := chart.get("data"), list):
         return ""
-    x_key, series, data = chart.get("xKey"), chart.get("series"), chart.get("data")
-    if not (isinstance(x_key, str) and isinstance(series, list) and isinstance(data, list)):
-        return ""
-    columns = [s for s in series if isinstance(s, dict) and isinstance(s.get("dataKey"), str)]
     rows = [d for d in data if isinstance(d, dict)]
-    if not columns or not rows:
+    x_key, columns = _chart_columns(chart, rows)
+    if not x_key:
         return ""
     formatted = chart.get("formattedData")
     formatted = formatted if isinstance(formatted, list) else []
@@ -300,7 +428,8 @@ def _chart_table(chart: Any) -> str:
             return shown[column["dataKey"]]
         raw = rows[index].get(column["dataKey"])
         suffix = column.get("valueSuffix") if isinstance(column.get("valueSuffix"), str) else ""
-        return None if raw is None else f"{raw}{suffix}"
+        prefix = column.get("valuePrefix") if isinstance(column.get("valuePrefix"), str) else ""
+        return None if raw is None else f"{prefix}{raw}{suffix}"
 
     header = [x_key] + [_text(c.get("label")) or c["dataKey"] for c in columns]
     lines = [
@@ -327,13 +456,14 @@ def _source(item: dict[str, Any]) -> Source:
         return value.strip() or None if isinstance(value, str) else None
 
     return Source(
-        url=_clean_url(text("url")),
+        url=clean_url(text("url")),
         title=text("title"),
         attribution=text("attribution"),
     )
 
 
-def _clean_url(url: str | None) -> str | None:
+def clean_url(url: str | None) -> str | None:
+    """A web address without ChatGPT's tracking parameter, or None for anything else."""
     if not url or not url.startswith(("http://", "https://")):
         return None
     # Drop the tracking parameter ChatGPT appends to every cited link.
@@ -355,12 +485,15 @@ def _alt(ref: dict[str, Any]) -> str | None:
 
 
 def _legacy_spans(text: str, citations: list[Any], sources: _Sources) -> list[tuple[int, int, str]]:
+    code = LiteralRanges(text)
     spans: list[tuple[int, int, str]] = []
     for cit in citations:
         if not isinstance(cit, dict):
             continue
         start, end = cit.get("start_ix"), cit.get("end_ix")
         if not (isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(text)):
+            continue
+        if _is_quoted(text, (start, end), code):
             continue
         meta = cit.get("metadata") if isinstance(cit.get("metadata"), dict) else {}
         spans.append((start, end, sources.marker([_source(meta)])))
@@ -412,7 +545,7 @@ def _render_marker(
     if kind in ("url", "link") and payload:
         label = _link_text(payload[0])
         target = payload[-1].strip() if len(payload) > 1 else ""
-        url = _clean_url(target) or (lookup[target].url if target in lookup else None)
+        url = clean_url(target) or (lookup[target].url if target in lookup else None)
         return f"[{label}]({link_url(url)})" if url else label
     return ""  # navlist, image_group, genui, map...
 
@@ -467,7 +600,7 @@ def _product_list(payload: str, products: dict[str, dict[str, Any]]) -> str:
 
 
 def _entity_name(span: str) -> str | None:
-    match = _MARKER_RE.search(span)
+    match = _MARKER_RE.search(_without_highlights(span))
     if not match or match.group(1) != "entity":
         return None
     payload = match.group(2).lstrip(_SEP)

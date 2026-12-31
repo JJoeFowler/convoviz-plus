@@ -7,10 +7,12 @@ collapsible parts use ``<details>`` rather than Obsidian-only callouts.
 
 from __future__ import annotations
 
+import hashlib
 import html
+import itertools
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import quote
@@ -19,15 +21,19 @@ import orjson
 
 from convoviz.fsnames import safe_stem
 from convoviz.markdown import (
+    LIST_MARKS_RE,
     blockquote,
     close_fences,
     currency_escaped,
     escape_inline,
+    escape_words,
     fence_for,
     html_escaped,
+    is_in_table,
     link_url,
     map_prose,
     math_to_dollars,
+    pipes_escaped,
 )
 from convoviz.model import (
     ASSISTANT_NAMES,
@@ -36,19 +42,21 @@ from convoviz.model import (
     AttachmentBlock,
     CodeBlock,
     DocumentBlock,
+    DrawingBlock,
     FileTextBlock,
     Message,
     NoticeBlock,
     OutputBlock,
+    PagesBlock,
     QuoteBlock,
     ReasoningBlock,
     Source,
     TextBlock,
 )
-from convoviz.tree import Fork, Thread, linearize
+from convoviz.tree import Fork, Thread, all_messages, linearize
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from datetime import datetime, tzinfo
 
     from convoviz.model import Attachment, Block, Conversation, Memory, Project
@@ -95,17 +103,21 @@ def render_conversation(
     options: RenderOptions,
     resolve: Callable[[Attachment], str | None],
     link: Callable[[str], str] | None = None,
+    pictures: dict[str, list[str]] | None = None,
 ) -> Note:
     """The complete note: properties, title, turns, footnotes.
 
     ``link`` turns a path relative to the archive root into a link from the
-    note; without it, Canvas documents aren't linked to their saved files.
+    note; without it, Canvas documents and drawings aren't linked to their saved files.
+    ``pictures`` has the links to the saved web pictures, by ``WebPicture.key``.
     """
     thread = linearize(conversation, include_forks=options.branches == "all")
     canvases = (
         {block: link(path) for path, block in document_files(conversation).items()} if link else {}
     )
-    renderer = _Renderer(options, options.assistant_for(conversation), resolve, canvases)
+    drawings = {block: path for path, block in drawing_files(conversation).items()} if link else {}
+    renderer = _Renderer(options, options.assistant_for(conversation), resolve, canvases, drawings)
+    renderer.pictures = pictures or {}
     body = renderer.thread(thread, nested=False)
     parts = [
         frontmatter(conversation, thread, options),
@@ -225,6 +237,12 @@ def _fenced(content: str, language: str = "") -> str:
     return f"{fence}{language}\n{content.rstrip()}\n{fence}"
 
 
+def _below(line: str) -> str:
+    """What the next lines start with to stay in the list or the quote that ``line`` is in."""
+    marks = LIST_MARKS_RE.match(line)
+    return re.sub(r"[^>\s]", " ", marks[0]) if marks else ""
+
+
 def _link_target(target: str) -> str:
     return quote(target, safe="/._-~#:")
 
@@ -244,8 +262,14 @@ def _merge_reasoning(messages: list[Message]) -> list[tuple[Message, Block]]:
                 and isinstance(previous, ReasoningBlock)
                 and not previous.title  # a recap closes the panel
             ):
-                text = "\n\n".join(t for t in (previous.text, block.text) if t)
-                pairs[-1] = (pairs[-1][0], ReasoningBlock(text, block.title or previous.title))
+                before = f"{previous.text}\n\n" if previous.text and block.text else previous.text
+                pictures = previous.pictures + tuple(
+                    replace(group, start=group.start + len(before)) for group in block.pictures
+                )
+                joined = ReasoningBlock(
+                    before + block.text, block.title or previous.title, pictures
+                )
+                pairs[-1] = (pairs[-1][0], joined)
                 continue
             pairs.append((message, block))
     return pairs
@@ -258,11 +282,14 @@ class _Renderer:
         assistant: str,
         resolve: Callable[[Attachment], str | None],
         canvases: dict[DocumentBlock, str] | None = None,
+        drawings: dict[DrawingBlock, str] | None = None,
     ) -> None:
         self.options = options
         self.assistant = assistant
         self.resolve = resolve
         self.canvases = canvases or {}
+        self.drawings = drawings or {}
+        self.pictures: dict[str, list[str]] = {}
         self.footnotes: list[Source] = []
         self._footnote_ids: dict[tuple[str | None, str | None], int] = {}
 
@@ -334,7 +361,7 @@ class _Renderer:
                 title = block.title or "Reasoning"
                 if not block.text.strip():
                     return f"*{escape_inline(title)}*"
-                return _details(title, self.prose(block.text))
+                return _details(title, self.prose(self.with_pictures(block)))
             case CodeBlock():
                 if not self.options.tool_calls or not block.code.strip():
                     return ""
@@ -354,6 +381,14 @@ class _Renderer:
                 return self.file_text(block)
             case DocumentBlock():
                 return self.document(block)
+            case DrawingBlock():
+                return self.drawing(block)
+            case PagesBlock():
+                links = [
+                    f"- [{escape_inline(page.title or page.url or '')}]({link_url(page.url or '')})"
+                    for page in block.pages
+                ]
+                return _details(f"Web pages found for this reply ({len(links)})", "\n".join(links))
             case NoticeBlock():
                 return f"*{escape_inline(block.text)}*"
         return ""
@@ -365,10 +400,40 @@ class _Renderer:
         if message.role == "user":
             text = map_prose(text, html_escaped, currency_escaped, _demoted)
             return close_fences(text).strip()
-        text = self.prose(text)
+        text = self.prose(self.with_pictures(block))
         if block.sources:
             text = _CITE_RE.sub(lambda m: self.cite(m.group(1), block.sources), text)
         return text
+
+    def with_pictures(self, block: TextBlock | ReasoningBlock) -> str:
+        """The text with the saved web pictures in place of what it says about them."""
+        out: list[str] = []
+        position = 0
+        for group in block.pictures:
+            if not any(p.key in self.pictures for p in group.pictures):
+                continue
+            shown: list[str] = []
+            for picture in group.pictures:
+                if picture.key not in self.pictures:
+                    continue
+                title = escape_words(picture.title or "Picture")
+                files = self.pictures[picture.key]
+                shown += [f"![{title}]({_link_target(file)})" for file in files]
+                if picture.link:
+                    shown.append(f"*{picture.link}*")
+            if rest := [p for p in group.pictures if p.key not in self.pictures]:
+                shown.append("\n".join(f"- {p.link}" for p in rest))
+            line = block.text[block.text.rfind("\n", 0, group.start) + 1 : group.start]
+            if group.in_table or is_in_table(block.text[: group.start], block.text[group.end :]):
+                words = pipes_escaped("<br>".join(shown).replace("\n", "<br>"))
+            else:
+                # In a list or a quote, what goes below has to stay in it.
+                below = _below(line)
+                words = "\n\n".join(shown).replace("\n", f"\n{below}")
+                words = words.replace(f"\n{below}\n", f"\n{below.rstrip()}\n")
+            out += [block.text[position : group.start], words]
+            position = group.end
+        return "".join(out) + block.text[position:]
 
     def prose(self, text: str) -> str:
         """Assistant-style Markdown: math delimiters, currency, headings, fences."""
@@ -450,6 +515,15 @@ class _Renderer:
             name = escape_inline(saved.rsplit("/", 1)[-1])
             body += f"\n\n*Final version saved as [{name}]({_link_target(saved)}).*"
         return _details(f"🗎 {label}{version}", body, open_=True)
+
+    def drawing(self, block: DrawingBlock) -> str:
+        """The drawing as a picture with its caption, or folded source without one."""
+        caption = escape_inline(block.caption)
+        if saved := self.drawings.get(block):
+            picture = f"![{caption or 'Drawing'}]({_link_target(saved)})"
+            return f"{picture}\n\n*{caption}*" if caption else picture
+        label = f"Drawing: {block.caption}" if block.caption else "Drawing"
+        return _details(label, _fenced(block.source, "svg"))
 
 
 # Code-fence languages of attached files whose text is shown.
@@ -552,6 +626,30 @@ def document_files(conversation: Conversation) -> dict[str, DocumentBlock]:
     return files
 
 
+DRAWINGS_DIR = "drawings"
+
+
+def drawing_files(conversation: Conversation) -> dict[str, DrawingBlock]:
+    """Every drawing that can be saved as a picture, on any branch, by file path.
+
+    The path starts at the note's own folder. VS Code's preview, for one, shows no
+    picture from outside that folder when a note is opened by itself.
+
+    Named by its caption, the conversation id and a hash of both the drawing and its
+    caption, so that names are stable across runs and no two collide.
+    """
+    suffix = conversation.id.replace("-", "")[:8]
+    files: dict[str, DrawingBlock] = {}
+    for message in all_messages(conversation):
+        for block in message.blocks:
+            if isinstance(block, DrawingBlock) and block.svg is not None:
+                stem = safe_stem(block.caption, fallback="Drawing", max_bytes=80)
+                content = f"{block.source}\0{block.caption}".encode("utf-8", "replace")
+                digest = hashlib.sha256(content).hexdigest()[:8]
+                files[f"{DRAWINGS_DIR}/{stem} ({suffix}-{digest}).svg"] = block
+    return files
+
+
 INSTRUCTIONS_PAGE = "Custom instructions.md"
 _INSTRUCTION_FIELDS = (
     ("user_profile", "About you"),
@@ -618,16 +716,32 @@ _TEXT_SUFFIXES = frozenset(
 )
 
 
-def project_paths(projects: list[Project]) -> dict[str, Project]:
-    """``projects/<name>.md`` for each project (plus the id when names clash)."""
-    stems = Counter(safe_stem(p.name).casefold() for p in projects)
-    paths: dict[str, Project] = {}
-    for project in projects:
-        stem = safe_stem(project.name)
-        if stems[stem.casefold()] > 1:
-            stem = f"{stem} ({project.id.replace('-', '')[:8]})"
-        paths[f"{PROJECTS_DIR}/{stem}.md"] = project
-    return paths
+def project_paths(projects: list[Project], taken: Iterable[str] = ()) -> dict[str, Project]:
+    """``projects/<name>.md`` for each project (plus the id when names clash).
+
+    ``taken`` has the names, of notes and of folders, that must be left alone: those of
+    projects that are not among these.
+    """
+    used = Counter({name.casefold() for name in taken})
+    used.update(safe_stem(p.name).casefold() for p in projects)
+    names: dict[str, str] = {}
+    for project in sorted(projects, key=lambda p: p.id):
+        stem = name = safe_stem(project.name)
+        if _clashes(name, used) > 1:
+            made = name = f"{stem} ({project.id.replace('-', '')[:8]})"
+            for number in itertools.count(2):
+                if not _clashes(name, used):
+                    break
+                name = f"{made} ({number})"
+            used[name.casefold()] += 1
+        names[project.id] = name
+    return {f"{PROJECTS_DIR}/{names[project.id]}.md": project for project in projects}
+
+
+def _clashes(name: str, used: Counter[str]) -> int:
+    """How many have the name. The folder of "a.md" would be where the note of "a" is."""
+    name = name.casefold()
+    return sum(used[same] for same in {name, f"{name}.md", name.removesuffix(".md")})
 
 
 def project_doc_paths(note_path: str, project: Project) -> list[str]:
