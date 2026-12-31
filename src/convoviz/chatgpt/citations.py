@@ -23,7 +23,8 @@ from typing import TYPE_CHECKING, Any
 import orjson
 
 from convoviz.markdown import link_url, map_prose, split_fenced
-from convoviz.model import CITE_CLOSE, CITE_OPEN, Source, TextBlock
+from convoviz.model import CITE_CLOSE, CITE_OPEN, PictureGroup, Source, TextBlock, WebPicture
+from convoviz.pictures import is_picture_address
 
 if TYPE_CHECKING:
     from convoviz.diagnostics import Diagnostics
@@ -81,6 +82,10 @@ class _Sources:
         return CITE_OPEN + ",".join(map(str, ids)) + CITE_CLOSE
 
 
+_PICTURE_TYPES = ("image_group", "image_v2")
+_PICTURE_MARKERS = ("image_group", "i")
+
+
 def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> TextBlock:
     """Replace citation markers in assistant ``text`` using message ``meta``."""
     if not text:
@@ -91,6 +96,7 @@ def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> Te
     refs = meta.get("content_references")
     if isinstance(refs, list) and refs:
         text = _apply_spans(text, _content_reference_spans(text, refs, sources, diagnostics))
+        text = _place_pictures(text, refs)
         footnote = _footnote_sources(refs)
     else:
         footnote = []
@@ -120,7 +126,7 @@ def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> Te
     text = _tidy_blank_lines(_collapse_repeats(text))
     if uncited := [f for f in footnote if not sources.known(f)]:
         text = text.rstrip() + "\n\nSources: " + sources.marker(uncited)
-    return TextBlock(text, tuple(sources.items))
+    return TextBlock(text, tuple(sources.items), _picture_groups(refs))
 
 
 def pages_found(text: str, meta: dict[str, Any]) -> tuple[Source, ...]:
@@ -226,7 +232,7 @@ def _content_reference_replacement(
     kind = raw_kind if isinstance(raw_kind, str) else ""
     if kind in _DROP_TYPES:
         return ""
-    if kind in ("image_group", "image_v2"):
+    if kind in _PICTURE_TYPES:
         return _image_links(ref)
     if kind == "client_defined_widget":
         data = ref["data"] if isinstance(ref.get("data"), dict) else {}
@@ -296,10 +302,45 @@ def _footnote_sources(refs: list[Any]) -> list[Source]:
     return found
 
 
+def _picture_groups(refs: Any) -> tuple[PictureGroup, ...]:
+    return tuple(
+        group
+        for ref in (refs if isinstance(refs, list) else ())
+        if isinstance(ref, dict) and ref.get("type") in _PICTURE_TYPES
+        if (group := _picture_group(ref)).pictures
+    )
+
+
+def _place_pictures(text: str, refs: list[Any]) -> str:
+    """Put the picture lists that don't say where they belong at the text's picture markers.
+
+    The 2026 export gives no position for them, but has as many as there are markers, in
+    the same order. With any other number, none is placed.
+    """
+    lists = [
+        ref
+        for ref in refs
+        if isinstance(ref, dict)
+        and ref.get("type") in _PICTURE_TYPES
+        and not ref.get("matched_text")
+        and not isinstance(ref.get("start_idx"), int)
+    ]
+    markers = [m for m in _MARKER_RE.finditer(text) if m[1] in _PICTURE_MARKERS] if lists else []
+    if len(markers) != len(lists):
+        return text
+    pairs = zip(markers, lists, strict=True)
+    return _apply_spans(text, [(m.start(), m.end(), _image_links(ref)) for m, ref in pairs])
+
+
 def _image_links(ref: dict[str, Any]) -> str:
     """Image search results become links to the pages they come from."""
+    group = _picture_group(ref)
+    return f"\n\n{group.text}\n\n" if group.pictures else ""
+
+
+def _picture_group(ref: dict[str, Any]) -> PictureGroup:
     images = ref.get("images")
-    links: list[str] = []
+    pictures: list[WebPicture] = []
     for entry in images if isinstance(images, list) else ():
         if not isinstance(entry, dict):
             continue
@@ -307,8 +348,12 @@ def _image_links(ref: dict[str, Any]) -> str:
         url = clean_url(_text(image.get("url")) or _text(image.get("content_url")))
         if url:
             title = _text(image.get("title")) or "Image"
-            links.append(f"- [{_link_text(title)}](<{url}>)")
-    return "\n\n" + "\n".join(links) + "\n\n" if links else ""
+            # OpenAI's copy, large or else small. The page's own picture is never fetched.
+            addresses = (_text(image.get(key)) for key in ("content_url", "thumbnail_url"))
+            address = next((a for a in addresses if a and is_picture_address(a)), None)
+            link = f"[{_link_text(title)}](<{url}>)"
+            pictures.append(WebPicture(address or url, title, link, address))
+    return PictureGroup("\n".join(f"- {p.link}" for p in pictures), tuple(pictures))
 
 
 def chart_table(chart: Any) -> str:

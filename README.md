@@ -158,6 +158,8 @@ convoviz ~/Downloads/chatgpt-export.zip -o ~/Notes/ChatGPT
 | `--branches active` | Only the replies you last viewed |
 | `--timezone Europe/Paris` | Time zone for dates |
 | `--no-insights` | Skip the charts |
+| `--web-pictures` | Download the web pictures of ChatGPT's older replies, from OpenAI's copies |
+| `--saved-chats FOLDER` | Take the web pictures of newer replies from chats saved with the browser extension AI Chat Exporter |
 | `-y` | Don't ask before using the export found in Downloads |
 
 `convoviz config init` creates a settings file for labels, tags, words to leave out of word clouds, and more. One setting is only there: `name_separator = " -- "` names notes `2026-03-14 -- Title.md`, which keeps the date apart from titles that start with a date of their own. It takes up to 16 bytes (16 plain characters). Changing it renames the notes convoviz manages on the next run; notes you edited or moved keep their names.
@@ -167,7 +169,7 @@ convoviz ~/Downloads/chatgpt-export.zip -o ~/Notes/ChatGPT
 <details>
 <summary><strong>Is my data uploaded anywhere?</strong></summary>
 
-No. convoviz makes no network requests, and the charts page loads nothing from the internet.
+No. convoviz makes no network requests unless you turn on `--web-pictures`, and the charts page loads nothing from the internet. With that option it downloads the web pictures ChatGPT showed you from OpenAI's own copies on `images.openai.com`, and contacts no other site.
 </details>
 
 <details>

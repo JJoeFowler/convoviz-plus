@@ -16,7 +16,7 @@ import orjson
 
 from convoviz.chatgpt.citations import pages_found, render_text
 from convoviz.chatgpt.drawings import add_missing_drawings
-from convoviz.chatgpt.layout import split_layout
+from convoviz.chatgpt.layout import layout_pictures, split_layout
 from convoviz.chatgpt.textfix import Directive, clean_assistant_text, split_directives
 from convoviz.model import (
     Attachment,
@@ -349,7 +349,10 @@ def _parts(
                         ctx.diagnostics.count(kind)
                         blocks.append(part)
                     elif part.strip():
-                        blocks.append(TextBlock(clean_assistant_text(part), block.sources))
+                        cleaned = clean_assistant_text(part)
+                        shown = tuple(g for g in block.pictures if g.text in cleaned)
+                        shown += layout_pictures(cleaned, f"{node_id}-{len(blocks)}")
+                        blocks.append(TextBlock(cleaned, block.sources, shown))
             if pages := pages_found(text, meta):
                 blocks.append(PagesBlock(pages))
         else:

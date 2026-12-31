@@ -6,6 +6,7 @@ Layout::
       conversations/2026/2026-03-14 Title.md   (layout "month": conversations/2026/03/…)
                                                (date and title joined by ``name_separator``)
       conversations/2026/drawings/…   ChatGPT's drawings, beside the notes that show them
+      conversations/2026/web-pictures/…   pictures from the web, if asked for
       attachments/…
       canvas/Title (1a2b3c4d).py   the final version of each ChatGPT Canvas document
       artifacts/Title (1a2b3c4d).html   … and of each Claude artifact or file
@@ -58,6 +59,7 @@ import orjson
 from convoviz.assets import AssetStore
 from convoviz.fsnames import safe_stem
 from convoviz.markdown import escape_inline
+from convoviz.pictures import PICTURES_DIR, WebPictures
 from convoviz.render import (
     ARTIFACTS_DIR,
     CANVAS_DIR,
@@ -210,6 +212,8 @@ class WriteReport:
     kept_files: list[str] = field(default_factory=list)
     # Generated files no longer produced (a renamed document or project), removed.
     removed_files: int = 0
+    # Notes that still name a web picture instead of showing it, when they were asked for.
+    without_pictures: list[str] = field(default_factory=list)
     attachments_copied: int = 0
     attachments_missing: int = 0
     total_notes: int = 0
@@ -280,8 +284,10 @@ class Writer:
         layout: Layout = "year",
         name_separator: str = DEFAULT_NAME_SEPARATOR,
         force: bool = False,
+        pictures: WebPictures | None = None,
     ) -> None:
         self.output = output
+        self.pictures = pictures or WebPictures(diagnostics)
         self.options = options
         self.diagnostics = diagnostics
         self.layout = layout
@@ -393,13 +399,18 @@ class Writer:
             self.report.deleted_skipped += 1
             return
 
+        missing_before = self.diagnostics.counters["missing_web_pictures"]
+        owner = f"conversation:{conversation.id}"
+        pictures = self._write_pictures(conversation, rel, owner)
+        if self.diagnostics.counters["missing_web_pictures"] > missing_before:
+            self.report.without_pictures.append(rel)
         note = render_conversation(
             conversation,
             self.options,
             lambda a: assets.link_from(target, a),
             lambda path: Path(os.path.relpath(self.output / path, target.parent)).as_posix(),
+            pictures,
         )
-        owner = f"conversation:{conversation.id}"
         for path, document in document_files(conversation).items():
             self._write_managed(path, (document.content.rstrip("\n") + "\n").encode(), owner)
         for path, drawing in drawing_files(conversation).items():
@@ -488,6 +499,39 @@ class Writer:
                 return
         _atomic_write(path, data)
         self.state.files[rel] = digest
+
+    def _write_pictures(
+        self, conversation: Conversation, note: str, owner: str
+    ) -> dict[str, list[str]]:
+        """Save a note's web pictures beside it; returns their paths from the note.
+
+        A picture may be impossible to get again, so one that is there is never replaced,
+        and an earlier copy in another folder stays until the new one is written.
+        """
+        folder = PurePosixPath(note).parent
+        earlier = [
+            PurePosixPath(rel)
+            for rel, its_owner in self.state.owners.items()
+            if its_owner == owner and PurePosixPath(rel).parent.name == PICTURES_DIR
+        ]
+        places = [self.output / folder, *{self.output / p.parent.parent for p in earlier}]
+        written: dict[str, list[str]] = {}
+        for key, files in self.pictures.files(conversation, places).items():
+            for path, data in files:
+                rel = (folder / path).as_posix()
+                target = self.output / rel
+                try:
+                    if not target.exists():
+                        _atomic_write(target, data)
+                        self.state.files[rel] = _sha(data)
+                except OSError as exc:
+                    self.diagnostics.warn(f"could not save the web picture {rel}: {exc}")
+                    self._produced |= {p.as_posix() for p in earlier if p.name == target.name}
+                    continue
+                self._produced.add(rel)
+                self.state.owners[rel] = owner
+                written.setdefault(key, []).append(path)
+        return written
 
     def _write_account_pages(self, export: LoadedExport) -> list[tuple[str, str]]:
         """Custom instructions, projects and memory; returns (label, path) for the index."""

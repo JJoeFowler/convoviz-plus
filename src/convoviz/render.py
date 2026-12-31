@@ -98,11 +98,13 @@ def render_conversation(
     options: RenderOptions,
     resolve: Callable[[Attachment], str | None],
     link: Callable[[str], str] | None = None,
+    pictures: dict[str, list[str]] | None = None,
 ) -> Note:
     """The complete note: properties, title, turns, footnotes.
 
     ``link`` turns a path relative to the archive root into a link from the
     note; without it, Canvas documents and drawings aren't linked to their saved files.
+    ``pictures`` has the links to the saved web pictures, by ``WebPicture.key``.
     """
     thread = linearize(conversation, include_forks=options.branches == "all")
     canvases = (
@@ -110,6 +112,7 @@ def render_conversation(
     )
     drawings = {block: path for path, block in drawing_files(conversation).items()} if link else {}
     renderer = _Renderer(options, options.assistant_for(conversation), resolve, canvases, drawings)
+    renderer.pictures = pictures or {}
     body = renderer.thread(thread, nested=False)
     parts = [
         frontmatter(conversation, thread, options),
@@ -269,6 +272,7 @@ class _Renderer:
         self.resolve = resolve
         self.canvases = canvases or {}
         self.drawings = drawings or {}
+        self.pictures: dict[str, list[str]] = {}
         self.footnotes: list[Source] = []
         self._footnote_ids: dict[tuple[str | None, str | None], int] = {}
 
@@ -379,9 +383,41 @@ class _Renderer:
         if message.role == "user":
             text = map_prose(text, html_escaped, currency_escaped, _demoted)
             return close_fences(text).strip()
-        text = self.prose(text)
+        text = self.prose(self.with_pictures(block) if self.pictures else text)
         if block.sources:
             text = _CITE_RE.sub(lambda m: self.cite(m.group(1), block.sources), text)
+        return text
+
+    def with_pictures(self, block: TextBlock) -> str:
+        """The text with the saved web pictures in place of what it says about them."""
+        text = block.text
+        after: dict[str, int] = {}
+        taken: list[tuple[int, int]] = []
+        spans: list[tuple[int, int, str]] = []
+        # The longest first: a shorter list may have the same start as a longer one.
+        for group in sorted(block.pictures, key=lambda g: -len(g.text)):
+            start = text.find(group.text, after.get(group.text, 0))
+            while covering := [e for s, e in taken if s <= start < e]:
+                start = text.find(group.text, max(covering))
+            if start < 0:
+                continue
+            after[group.text] = end = start + len(group.text)
+            taken.append((start, end))
+            saved = [p for p in group.pictures if p.key in self.pictures]
+            if not saved:
+                continue
+            shown: list[str] = []
+            for picture in saved:
+                title = escape_inline(picture.title or "Picture")
+                files = self.pictures[picture.key]
+                shown += [f"![{title}]({_link_target(file)})" for file in files]
+                if picture.link:
+                    shown.append(f"*{picture.link}*")
+            if rest := [p for p in group.pictures if p.key not in self.pictures]:
+                shown.append("\n".join(f"- {p.link}" for p in rest))
+            spans.append((start, end, "\n\n".join(shown)))
+        for start, end, shown_text in sorted(spans, reverse=True):
+            text = text[:start] + shown_text + text[end:]
         return text
 
     def prose(self, text: str) -> str:

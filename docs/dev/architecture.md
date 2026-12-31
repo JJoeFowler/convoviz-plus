@@ -31,6 +31,7 @@ input paths ─► source.py ─► export.py ─► load.py ─┬─► chatgp
 | `markdown.py` | Code-aware text utilities: transform prose without touching code, close fences, math delimiters, escaping. |
 | `fsnames.py` | Safe file names that keep any script (Cyrillic, CJK, emoji…). |
 | `assets.py` | Copies attachments under readable names with real extensions (magic-byte sniffing for `.dat`). |
+| `pictures.py` | Web pictures ChatGPT showed: downloaded from OpenAI's copies, or taken from chats saved with AI Chat Exporter. The only module that can go online, and only if asked. |
 | `writer.py` | Output layout and the incremental `state.json` logic. Writes `index.md`, `Conversations.base`, `Custom instructions.md`, `Claude memory.md`, and the `canvas/`, `artifacts/`, `drawings/` and `projects/` files. |
 | `stats.py` / `insights.py` | Usage aggregates → a self-contained HTML page of hand-built SVG charts. |
 | `census.py` | The anonymous structure report behind `convoviz inspect`. |

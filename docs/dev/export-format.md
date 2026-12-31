@@ -92,7 +92,12 @@ and Nexus, med confidence):
   convoviz writes a table. `code_block` widgets already have their Markdown in
   the text.
 - `image_group`/`image_v2` carry `images[].image_result` (`title`, `url`,
-  `content_url`). convoviz links the pages and never embeds remote images.
+  `content_url`, `thumbnail_url`). In the December 2026 export they have no
+  `matched_text` or index: the text has one `image_group` or `i` marker for each, in the
+  same order. convoviz links the pages. With `--web-pictures` it downloads the copies on
+  `images.openai.com` (`pictures.py`), and never contacts another host.
+- `<AsyncImage query="…"/>` or `ref="turn0image1"` in replies with layout components has no
+  address anywhere in the export. `--saved-chats` finds the picture by the words around it.
 - `products{"selections": [["turn0product1", "Name"], …]}` markers mark a
   shopping carousel. The reference's `products[]` has `cite`, `title`, `price`,
   `featured_tag` and `merchants`, and the two match on the `productN` suffix.

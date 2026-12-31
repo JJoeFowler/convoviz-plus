@@ -29,9 +29,17 @@ versions follow [SemVer](https://semver.org).
   a part that computes what it shows is kept as its source in a folded block.
 - When the export no longer says which web page a `<Cite>` tag means, the pages found
   for the reply are listed after it in a folded block.
+- Pictures from the web that ChatGPT showed can be put in the notes. They are off by
+  default. `--web-pictures` downloads those of older replies from OpenAI's copies
+  (`images.openai.com`), and contacts no other site. `--saved-chats FOLDER` takes those of
+  newer replies, which the export doesn't say where to find, from chats saved with the
+  browser extension AI Chat Exporter. They are saved in a `web-pictures` folder beside
+  the note, and kept when the address stops working.
 
 ### Fixed
 
+- Lists of web pictures in a ChatGPT export that gives no position for them were left out.
+  They are now put at the reply's picture markers, as links to the pages.
 - A note that has to take a distinct name, because another chat on the same day has
   the same title, no longer overwrites a file already on that name: one of your own,
   or a note you moved there. It takes the next free name, `Title (1a2b3c4d) (2).md`.

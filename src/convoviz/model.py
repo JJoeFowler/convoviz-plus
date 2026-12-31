@@ -49,11 +49,31 @@ class Attachment:
 
 
 @dataclass(frozen=True, slots=True)
+class WebPicture:
+    """A picture from the web that a reply showed. The export has no copy of it."""
+
+    key: str  # tells it from every other picture of the conversation
+    title: str
+    link: str = ""  # Markdown link to the page it comes from
+    address: str | None = None  # the provider's own copy, if the export says where it is
+    several: bool = False  # it may have been more than one
+
+
+@dataclass(frozen=True, slots=True)
+class PictureGroup:
+    """Pictures shown together, and what a ``TextBlock`` says where they were."""
+
+    text: str
+    pictures: tuple[WebPicture, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class TextBlock:
     """Markdown prose. May contain encoded citation markers (see ``CITE_OPEN``)."""
 
     text: str
     sources: tuple[Source, ...] = ()
+    pictures: tuple[PictureGroup, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

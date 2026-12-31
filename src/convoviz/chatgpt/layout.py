@@ -25,7 +25,7 @@ from convoviz.chatgpt.citations import chart_table, clean_url
 from convoviz.chatgpt.drawings import split_drawings
 from convoviz.chatgpt.textfix import Directive, draft_label
 from convoviz.markdown import escape_inline, fence_for, link_url
-from convoviz.model import CITE_CLOSE, CITE_OPEN, DrawingBlock
+from convoviz.model import CITE_CLOSE, CITE_OPEN, DrawingBlock, PictureGroup, WebPicture
 from convoviz.values import as_dict, as_str
 
 # Components that hold others and say nothing themselves.
@@ -82,6 +82,9 @@ _COMPUTED_RE = re.compile(r"\{(?:#(?:each|if|key|await)|@(?:body|const|render|ht
 _EXPRESSION_RE = re.compile(r"[=>\s]\{\s*[A-Za-z_(!][^{}]*\}|=>")
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")
 _LOOKUP_RE = re.compile(r"turn\d+\w+\.\w+")
+_PICTURE_NOTE_RE = re.compile(
+    r"\*\((?:A picture|(Pictures)) from the web (?:was|were) here(?:: ([^\n]*?))?\.\)\*"
+)
 _SEVERAL_PICTURES = "Pictures from the web were"
 _CITE_RE = re.compile(re.escape(CITE_OPEN) + r"[\d,]*" + re.escape(CITE_CLOSE))
 
@@ -153,6 +156,22 @@ def split_layout(text: str) -> list[str | DrawingBlock | Directive]:
     else:
         return [original]
     return _split_held(text, held)
+
+
+def _unescaped(text: str) -> str:
+    return re.sub(r"\\([^\w\s])", r"\1", text)
+
+
+def _noted_picture(key: str, match: re.Match[str]) -> WebPicture:
+    return WebPicture(key, _unescaped(match[2] or ""), several=match[1] is not None)
+
+
+def layout_pictures(text: str, key: str) -> tuple[PictureGroup, ...]:
+    """The web pictures that ``split_layout`` left a note about. ``key`` tells them apart."""
+    return tuple(
+        PictureGroup(match[0], (_noted_picture(f"{key}-{index}", match),))
+        for index, match in enumerate(_PICTURE_NOTE_RE.finditer(text))
+    )
 
 
 def _marker(held: list[_Held]) -> str:
