@@ -20,6 +20,7 @@ import orjson
 
 from convoviz.fsnames import safe_stem
 from convoviz.markdown import (
+    LIST_MARKS_RE,
     blockquote,
     close_fences,
     currency_escaped,
@@ -27,9 +28,11 @@ from convoviz.markdown import (
     escape_words,
     fence_for,
     html_escaped,
+    is_in_table,
     link_url,
     map_prose,
     math_to_dollars,
+    pipes_escaped,
 )
 from convoviz.model import (
     ASSISTANT_NAMES,
@@ -52,7 +55,7 @@ from convoviz.model import (
 from convoviz.tree import Fork, Thread, all_messages, linearize
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
     from datetime import datetime, tzinfo
 
     from convoviz.model import Attachment, Block, Conversation, Memory, Project
@@ -231,6 +234,12 @@ def _details(summary: str, body: str, *, open_: bool = False) -> str:
 def _fenced(content: str, language: str = "") -> str:
     fence = fence_for(content)
     return f"{fence}{language}\n{content.rstrip()}\n{fence}"
+
+
+def _below(line: str) -> str:
+    """What the next lines start with to stay in the list or the quote that ``line`` is in."""
+    marks = LIST_MARKS_RE.match(line)
+    return re.sub(r"[^>\s]", " ", marks[0]) if marks else ""
 
 
 def _link_target(target: str) -> str:
@@ -413,7 +422,15 @@ class _Renderer:
                     shown.append(f"*{picture.link}*")
             if rest := [p for p in group.pictures if p.key not in self.pictures]:
                 shown.append("\n".join(f"- {p.link}" for p in rest))
-            out += [block.text[position : group.start], "\n\n".join(shown)]
+            line = block.text[block.text.rfind("\n", 0, group.start) + 1 : group.start]
+            if group.in_table or is_in_table(block.text[: group.start], block.text[group.end :]):
+                words = pipes_escaped("<br>".join(shown).replace("\n", "<br>"))
+            else:
+                # In a list or a quote, what goes below has to stay in it.
+                below = _below(line)
+                words = "\n\n".join(shown).replace("\n", f"\n{below}")
+                words = words.replace(f"\n{below}\n", f"\n{below.rstrip()}\n")
+            out += [block.text[position : group.start], words]
             position = group.end
         return "".join(out) + block.text[position:]
 
@@ -698,9 +715,13 @@ _TEXT_SUFFIXES = frozenset(
 )
 
 
-def project_paths(projects: list[Project]) -> dict[str, Project]:
-    """``projects/<name>.md`` for each project (plus the id when names clash)."""
+def project_paths(projects: list[Project], taken: Iterable[str] = ()) -> dict[str, Project]:
+    """``projects/<name>.md`` for each project (plus the id when names clash).
+
+    ``taken`` has the notes of projects that are not among these, and must be left alone.
+    """
     stems = Counter(safe_stem(p.name).casefold() for p in projects)
+    stems.update({PurePosixPath(path).stem.casefold(): 1 for path in taken})
     paths: dict[str, Project] = {}
     for project in projects:
         stem = safe_stem(project.name)

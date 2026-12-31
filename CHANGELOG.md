@@ -49,6 +49,10 @@ versions follow [SemVer](https://semver.org).
 - A note that has to take a distinct name, because another chat on the same day has
   the same title, no longer overwrites a file already on that name: one of your own,
   or a note you moved there. It takes the next free name, `Title (1a2b3c4d) (2).md`.
+- A document from ChatGPT's canvas, or another file beside a note, whose name changed only
+  in its case is kept and updated. On Windows and macOS it was deleted.
+- A project no longer takes over the note and files of another one with the same name that
+  the new export doesn't have.
 
 ## 2.0.1 — 2026-11
 

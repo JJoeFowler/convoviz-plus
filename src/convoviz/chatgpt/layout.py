@@ -33,12 +33,20 @@ from convoviz.chatgpt.literals import (
     hold_literals,
     is_markdown,
     json_or_none,
+    shown_length,
     split_held,
     tag_end,
     without_marks,
 )
 from convoviz.chatgpt.textfix import Directive, draft_label
-from convoviz.markdown import escape_words, fence_for, link_url
+from convoviz.markdown import (
+    LIST_MARKS_RE,
+    escape_words,
+    fence_for,
+    is_in_table,
+    link_url,
+    pipes_escaped,
+)
 from convoviz.model import CITE_CLOSE, CITE_OPEN, DrawingBlock, PictureGroup, WebPicture
 from convoviz.values import as_dict, as_str
 
@@ -95,6 +103,9 @@ _COMPUTED_RE = re.compile(r"\{(?:#(?:each|if|key|await)|@(?:body|const|render|ht
 _EXPRESSION_RE = re.compile(r"[=>\s]\{\s*[A-Za-z_(!][^{}]*\}|=>")
 _INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")
 _LOOKUP_RE = re.compile(r"turn\d+\w+\.\w+")
+_PICTURES = ("AsyncImage", "AsyncImageGroup")
+# How much of a line is needed to tell the list, the quote or the table it is in.
+_BEGINNING = 40
 _SEVERAL_PICTURES = "Pictures from the web were"
 _CITE_RE = re.compile(re.escape(CITE_OPEN) + r"[\d,]*" + re.escape(CITE_CLOSE))
 _DRAFT_RE = re.compile(r"(?P<ticks>`+)|(?P<svg><svg(?=\s+[\w:-]+\s*=))|<WritingBlock(?=[\s/>])")
@@ -122,6 +133,28 @@ class _Node:
     end: int = 0
 
 
+def _beginning(line: str, text: str) -> str:
+    """The first characters of the line that ``text`` ends with, when it goes on ``line``."""
+    _, newline, last = text.rpartition("\n")
+    return last[:_BEGINNING] if newline else (line + last[:_BEGINNING])[:_BEGINNING]
+
+
+def _is_in_item(line: str) -> bool:
+    """Whether ``line`` is in a list, a quote or a table that the reply wrote as Markdown."""
+    marks = LIST_MARKS_RE.match(line)
+    return line.lstrip().startswith("|") or bool(marks and marks[0].strip())
+
+
+def _is_in_row(out: list[str], after: _Node | str) -> bool:
+    """Whether what comes next is in a table that the reply wrote without outer pipes."""
+    pieces: list[str] = []
+    for piece in reversed(out):
+        pieces.append(piece)
+        if "\n\n" in piece:
+            break
+    return is_in_table("".join(reversed(pieces)), after if isinstance(after, str) else "")
+
+
 def split_layout(text: str, pieces: Pieces | None = None) -> list[str | DrawingBlock | Directive]:
     """Split a reply's text into drawings, drafts and the text around them, as Markdown.
 
@@ -138,7 +171,8 @@ def split_layout(text: str, pieces: Pieces | None = None) -> list[str | DrawingB
     for part in split_drawings(_hold_drafts(text, pieces)):
         if isinstance(part, DrawingBlock):
             source = expanded(part.source, pieces, as_source=True)
-            out.append(f"\n\n{pieces.hold(Held(replace(part, source=source)))}\n\n")
+            whole = replace(part, source=source, caption=expanded(part.caption, pieces))
+            out.append(f"\n\n{pieces.hold(Held(whole))}\n\n")
         else:
             out.append(part)
     text = "".join(out)
@@ -364,6 +398,7 @@ class _Writer:
         ends_line = self._ends_line(node.children)
         out: list[str] = []
         line_is_empty = True
+        begin = ""  # how the current line begins
         for index, child in enumerate(node.children):
             if isinstance(child, str):
                 text = unindent.sub("\n", child) if indent else child
@@ -371,15 +406,22 @@ class _Writer:
                     text = " " + text  # or Markdown wouldn't end the emphasis there
                 out.append(text)
                 line = text.rpartition("\n")[2]
+                begin = _beginning(begin, text)
                 line_is_empty = not line.strip() and ("\n" in text or line_is_empty)
                 continue
             alone = line_is_empty and ends_line[index]
             block = child.name in _BLOCKS or (child.name in _STYLED and (alone or apart))
+            if block and child.name in _PICTURES:
+                # A paragraph of its own would end the list, quote or table.
+                after = node.children[index + 1] if index + 1 < len(node.children) else ""
+                block = not (_is_in_item(begin) or _is_in_row(out, after))
             text = self._node(child, block=block)
             if block or (child.name == "math" and text.startswith("$$")):
                 out.append(f"\n\n{text}\n\n")
                 line_is_empty = True
+                begin = ""
                 continue
+            begin = _beginning(begin, text)
             if text:
                 if out and out[-1][-1:] == "*" and text[0] == "*":
                     text = " " + text
@@ -480,7 +522,7 @@ class _Writer:
             # before one for money, so it gets the marks that it turns into dollar signs.
             is_block = attributes.get("block", "false") != "false"
             return f"$${value}$$" if is_block else rf"\({value}\)"
-        if name in ("AsyncImage", "AsyncImageGroup"):
+        if name in _PICTURES:
             query = attributes.get("query", "")
             parsed = json_or_none(query) if query.startswith("[") else query
             queries = [q for q in (parsed if isinstance(parsed, list) else [parsed]) if q]
@@ -488,7 +530,8 @@ class _Writer:
             several = name == "AsyncImageGroup"
             what = _SEVERAL_PICTURES if several else "A picture from the web was"
             words = f"*({what} here{': ' if title else ''}{escape_words(title)}.)*"
-            picture = WebPicture("", title, several=several)
+            # The title is also the name of a file, so nothing may be left set aside in it.
+            picture = WebPicture("", expanded(title, self.pieces), several=several)
             return self.pieces.named(PictureGroup(words, (picture,)))
         if name == "Reddit":
             quotes = json_or_none(attributes.get("quotes", ""))
@@ -555,7 +598,7 @@ class _Writer:
 
     @staticmethod
     def _fits(items: list[str]) -> bool:
-        return sum(map(len, items)) <= _SHORT and not any(
+        return sum(map(shown_length, items)) <= _SHORT and not any(
             "\n" in item or HELD_RE.search(item) or re.match(r"[-+*>|#] |\||---|\d+[.)] ", item)
             for item in items
         )
@@ -641,7 +684,8 @@ class _Writer:
             lambda m: str(self.pieces.held[int(m[1])].piece).strip().replace("\n", "<br>"),
             "<br>".join(lines),
         )
-        return text.replace("|", "\\|")
+        self.pieces.in_table(text)
+        return pipes_escaped(text)
 
 
 def _placed(rows: list[list[_Node]]) -> list[dict[int, _Node]] | None:

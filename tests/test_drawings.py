@@ -343,6 +343,15 @@ def test_a_picture_has_a_white_background_unless_it_sets_its_own(style: str, exp
         + "`}</style>"
         + "<g/>" * 5_000
         + "</svg>",
+        "<svg x='1'><style>{`"
+        + "".join(f".a{{fill:url(#p{n});opacity:.5}}" for n in range(9_000))
+        + "`}</style>"
+        + "".join(f'<g class="a" id="p{n}"/>' for n in range(9_000))
+        + "</svg>",
+        f"<svg x='1'><path stroke-dasharray='1' d='{'1' * 200_000}{'1e' * 50_000}'/></svg>",
+        "<svg x='1'><style>{`" + '"a' * 100_000 + "/*" * 50_000 + "`}</style></svg>",
+        "<svg x='1'><style>{`.a{fill:red}" + " " * 200_000 + "`}</style></svg>",
+        "<svg x='1'><style>{`" + "@media{a{}" * 30_000 + "`}</style></svg>",
     ],
     ids=[
         "captions",
@@ -353,6 +362,11 @@ def test_a_picture_has_a_white_background_unless_it_sets_its_own(style: str, exp
         "lone braces",
         "references",
         "rules",
+        "rules for one class",
+        "numbers",
+        "strings",
+        "spaces in a style",
+        "at-rules",
     ],
 )
 def test_long_input_is_read_quickly(text: str) -> None:
@@ -397,6 +411,96 @@ def test_a_drawing_in_a_writing_block_stays_as_written() -> None:
 
 def test_a_reply_without_drawings_is_unchanged() -> None:
     assert _blocks("<box>x</box>", "Plain.") == [TextBlock("Plain.")]
+
+
+_SHADOW = (
+    '<filter id="s"><feGaussianBlur in="SourceAlpha" stdDeviation="3"/><feOffset dy="2"/>'
+    '<feComponentTransfer><feFuncA type="linear" slope=".3"/></feComponentTransfer>'
+    '<feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>'
+)
+_CARD = '<g><rect width="80" height="40" rx="6"/><text>Card</text></g>'
+
+
+@pytest.mark.parametrize(
+    "inside",
+    [
+        _SHADOW + _CARD.replace("<rect", '<rect filter="url(#s)"') * 24,
+        f"<style>{{`.card{{filter:url(#s)}}`}}</style>{_SHADOW}{_CARD * 100}"
+        + _CARD.replace("<rect", '<rect class="card"') * 24,
+        "<style>{`/* a card */ .a, g > .card {filter:drop-shadow(0 1px 2px #000)}`}</style>"
+        + _CARD * 100
+        + _CARD.replace("<rect", '<rect class="card a"') * 24,
+        '<linearGradient id="p"><stop/><stop/><stop/></linearGradient>'
+        + _SHADOW
+        + '<rect filter="url(#s)" fill="url(#p)"/>' * 24,
+        '<g stroke-dasharray="4 4">' + '<path d="M0 300H800"/>' * 50 + "</g>",
+        '<rect width="300" height="200" stroke-dasharray="6"/>' * 40,
+        '<circle r="100%" stroke-dasharray="2 0"/><path d="M0 0" stroke-dasharray="none"/>',
+        '<g fill-opacity=".5"><rect/></g>' * 5_000,
+        '<path d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"/>' * 20
+        + '<line x2="200" stroke-dasharray="4 4"/>',
+        "<style>{`@media (prefers-color-scheme: dark){.box{fill:#222}} .card{filter:url(#s)}`}"
+        f"</style>{_SHADOW}" + _CARD.replace("<rect", '<rect class="card"') * 24,
+    ],
+    ids=[
+        *("shadows", "shadows from a style", "a rule for some", "shadows and gradients"),
+        *("dashed grid", "dashed boxes", "dashed circle", "see-through shapes"),
+        *("icon beside dashes", "shadows and dark mode"),
+    ],
+)
+def test_what_real_drawings_use_is_a_picture(inside: str) -> None:
+    assert _svg(inside) is not None
+
+
+@pytest.mark.parametrize(
+    "inside",
+    [
+        '<filter id="f"><feGaussianBlur stdDeviation="200"/></filter>'
+        + '<rect width="9999" height="9999" filter="url(#f)"/>' * 60,
+        '<filter id="f"><feMorphology radius="200"/></filter>'
+        + '<rect width="9999" height="9999" filter="url(#f)"/>' * 12,
+        '<g opacity=".5"><rect width="9999" height="9999"/><circle r="9"/></g>' * 5_000,
+        "<style>{`g{mix-blend-mode:multiply}`}</style>" + "<g><rect/><circle/></g>" * 5_000,
+        '<rect width="9999" height="9999" fill-opacity=".5"/>' * 60_000,
+        '<g id="a"><rect/><rect/></g>' + '<use href="#a" opacity=".5"/>' * 5_000,
+        '<g style="OPACITY:.5"><rect/></g>' * 5_000,
+        '<rect style="mix-blend-mode:multiply"/>' * 6_000,
+        '<g><rect/><animate attributeName="opacity" values="0;1"/></g>' * 5_000,
+        '<g style="filter:brightness(.9)"><rect/></g>' * 2_000,
+        "<style>{`.c{opacity:.5}`}</style>" + '<g class="b c"><rect/></g>' * 5_000,
+        "<style>{`@media all{.c{filter:blur(2px)}}`}</style>" + '<g class="c"/>' * 60,
+        (
+            "<style>{`.c{fill:url(#p)}`}</style>"
+            '<pattern id="p"><rect class="c"/></pattern><rect class="c"/>'
+        ),
+        '<path d="M0 500H1600" stroke-dasharray=".002"/>',
+        '<path d="M0 500H1600" style="stroke-dasharray:1e-3 1e-3"/>',
+        '<path d="M0 0H1000000" stroke-dasharray="4"/>',
+        '<path d="M0 500H9" pathLength="1e6" stroke-dasharray="1"/>',
+        "<style>{`path{stroke-dasharray:.002px}`}</style>" + '<path d="M0 500H1600"/>',
+        '<path d="M0 500H1600" stroke-dasharray="calc(1px/999)"/>',
+        '<g stroke-dasharray=".002"><circle r="100"/></g>',
+        '<path d="M0 500H1600"><animate attributeName="stroke-dasharray" to=".002"/></path>',
+        '<path stroke-dasharray="4" d="M1e999 0L1e999 0"/>',
+    ],
+    ids=[
+        *("blurs", "thick lines", "groups", "groups in a style", "shapes", "copies"),
+        *("capital letters", "blending", "animation", "brightness", "class", "media rule"),
+        *("a pattern in itself", "dashes", "dashes in a style", "long line", "counted line"),
+        *("dashes from a rule", "computed dashes", "inherited dashes", "animated dashes"),
+        "endless line",
+    ],
+)
+def test_a_drawing_that_fills_the_screen_too_often_is_not_a_picture(inside: str) -> None:
+    assert _svg(inside) is None
+
+
+def test_a_long_filter_that_many_shapes_use_is_read_once() -> None:
+    steps = "<feOffset/>" * 10_000
+    shapes = '<rect filter="url(#f)"/>' * 20_000
+    start = time.perf_counter()
+    assert _svg(f'<filter id="f">{steps}</filter>{shapes}') is None
+    assert time.perf_counter() - start < 5
 
 
 def test_the_note_shows_the_saved_drawing(tmp_path: Path) -> None:

@@ -13,6 +13,8 @@ take a browser forever (:func:`_is_safe`). Any other one is kept as its source.
 
 from __future__ import annotations
 
+import functools
+import math
 import re
 from bisect import bisect_right
 from collections import Counter
@@ -434,15 +436,37 @@ def _is_plain_css(css: str | None) -> bool:
 
 
 # A few lines can stand for billions of shapes: ten copies of a group that holds ten
-# copies of another, and so on. 100,000 take a browser about 1.5 seconds.
-_MAX_DRAWN = 100_000
-# Each step of a filter, such as a blur, takes a browser as long as this many shapes.
-_FILTER_COST = 150
-_BLUR_RE = re.compile(r"\b(?:blur|drop-shadow)\(", re.IGNORECASE)
+# copies of another, and so on. All these numbers were measured without a graphics card, on
+# shapes that fill the screen: this many of them take a browser some ten seconds. Small ones
+# take it far less. This only has to stop a drawing that would freeze it for minutes.
+_MAX_DRAWN = 50_000
+# How many shapes take a browser as long as one step of a filter: a blur looks at the
+# neighbors of every pixel, and most others only at the pixel itself.
+_BLUR_COST = 1_000
+_COMPOSITE_COST = 200
+_STEP_COST = 50
+_BLURS = frozenset(
+    _SVG + name
+    for name in (  # noqa: SIM905 - a list would take a line for each
+        "feConvolveMatrix feDiffuseLighting feDisplacementMap feDropShadow feGaussianBlur"
+        " feMorphology feSpecularLighting feTurbulence"
+    ).split()
+)
+_FILTERS_RE = re.compile(
+    r"\b(?:(blur|drop-shadow)|brightness|contrast|grayscale|hue-rotate|invert|opacity|saturate"
+    r"|sepia)\(",
+    re.IGNORECASE,
+)
+# A group that is see-through or cut out as a whole is drawn apart first, then once more.
+# So is anything that mixes its colors with what is behind it.
+_LAYER_COST = 10
+_LAYER_RE = re.compile(r"(?<![\w-])(?:opacity|mask|clip-path|isolation)\b", re.IGNORECASE)
+_BLEND_RE = re.compile(r"\bmix-blend-mode\b", re.IGNORECASE)
 # The steps of a filter whose own work grows with a number it is given.
 _OCTAVES_RE = re.compile(r"\s*(\d+)\s*")
 # This many points of a line, or letters, take a browser as long as one shape.
 _POINTS_PER_SHAPE = 10
+_DASHES_PER_SHAPE = 2
 # Longer than any real drawing: those have some thousands of characters.
 _MAX_LENGTH = 2_000_000
 # At least one for each point of a line: every number and command of its path.
@@ -464,31 +488,219 @@ def _letters_shown(element: ET.Element) -> int:
     return len(element.text or "") + sum(len(child.tail or "") for child in element)
 
 
-def _steps(used: ET.Element) -> int:
-    """How many steps a filter has, counting a costly one more than once."""
-    steps = 0
+def _filter_cost(used: ET.Element) -> int:
+    """How many shapes take a browser as long as the filter does.
+
+    It stops at more than any drawing may have.
+    """
+    cost = 0
     for step in used.iter():
         if step is used:
             continue
-        steps += 1
+        if step.tag == f"{_SVG}feComposite":
+            cost += _COMPOSITE_COST
+        else:
+            cost += _BLUR_COST if step.tag in _BLURS else _STEP_COST
         if step.tag == f"{_SVG}feTurbulence":
             octaves = _OCTAVES_RE.fullmatch(step.get("numOctaves", ""))
-            steps += int(octaves[1][:9]) if octaves else 0
+            cost += _BLUR_COST * int(octaves[1][:9]) if octaves else 0
         elif step.tag == f"{_SVG}feConvolveMatrix":
             # It reads this many neighbors of every pixel.
-            steps += len(_POINT_RE.findall(step.get("kernelMatrix", ""))) // 10
-    return steps
+            cost += _BLUR_COST * (len(_POINT_RE.findall(step.get("kernelMatrix", ""))) // 10)
+        elif step.tag == f"{_SVG}feMorphology":
+            cost += 4 * _BLUR_COST
+        if cost > _MAX_DRAWN:
+            break
+    return cost
+
+
+# ---- the dashes of dashed lines, each of which is drawn by itself
+
+_NUMBER_RE = re.compile(r"((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|[a-z]*)", re.IGNORECASE)
+_PATH_NUMBER_RE = re.compile(r"(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", re.IGNORECASE)
+_DASHES_RE = re.compile(r"\bstroke-dasharray\s*:([^;}]*)", re.IGNORECASE)
+_CSS_SIZE_RE = re.compile(r"(?<![\w-])(?:r|rx|ry|width|height)\s*:([^;}]*)", re.IGNORECASE)
+_PATH_PART_RE = re.compile(r"([MLHVCSQTAZ])([^MLHVCSQTAZ]*)", re.IGNORECASE)
+_SIGNED_NUMBER_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", re.IGNORECASE)
+# The seven numbers of an arc. The fourth and the fifth are 0 or 1, and icons often have no
+# space after them.
+_ARC_RE = re.compile(
+    r"[\s,]*+".join([rf"({_SIGNED_NUMBER_RE.pattern})"] * 3 + ["([01])"] * 2)
+    + rf"[\s,]*+({_SIGNED_NUMBER_RE.pattern})[\s,]*+({_SIGNED_NUMBER_RE.pattern})",
+    re.IGNORECASE,
+)
+# How many numbers each command of a path takes at a time.
+_TAKES = {"M": 2, "L": 2, "T": 2, "H": 1, "V": 1, "S": 4, "Q": 4, "C": 6, "A": 7}
+# At the most how long an outline is, for each of the lengths that describe it.
+_AROUND = {"width": 2, "height": 2, "r": 7, "rx": 4, "ry": 4}
+_LINES = tuple(
+    _SVG + name for name in ("path", "line", "rect", "circle", "ellipse", "polyline", "polygon")
+)
+_PIXELS = {"in": 96, "cm": 38, "mm": 4, "pt": 2, "pc": 16, "em": 16, "rem": 16}
+
+
+class _Dashes:
+    """How many dashes the lines of a drawing can have."""
+
+    def __init__(self, root: ET.Element, css: str) -> None:
+        self.size = 0.0  # of the drawing, for lengths in percent
+        styles = [css]
+        dashes: list[str] = []
+        for element in root.iter():
+            self.size = max(self.size, *_numbers(element.get("viewBox", "0")))
+            styles.append(element.get("style", ""))
+            dashes.append(element.get("stroke-dasharray", ""))
+            if element.get("attributeName", "").strip(_SPACES) == "stroke-dasharray":
+                for name in _ANIMATION_VALUES:
+                    dashes += element.get(name, "").split(";")
+        self.size = self.size or 1_000
+        dashes += (value for style in styles for value in _DASHES_RE.findall(style))
+        lengths = [0.0 if "(" in value else self._length(value) for value in set(dashes) if value]
+        computed = any("(" in value for value in dashes)
+        # The shortest pattern of dashes and gaps, for all lines: a line may inherit it.
+        self.shortest = 1e-9 if computed else min(filter(None, lengths), default=0.0)
+        self.in_styles = 0.0
+        if self.shortest:
+            sizes = (size for style in styles for size in _CSS_SIZE_RE.findall(style))
+            self.in_styles = 7 * sum(map(self._length, sizes))
+
+    def _length(self, value: str) -> float:
+        """All the lengths in ``value`` together."""
+        total = 0.0
+        for number, unit in _NUMBER_RE.findall(value):
+            scale = self.size / 100 if unit == "%" else _PIXELS.get(unit.lower(), 1)
+            total += float(number) * scale
+        return total
+
+    def of(self, element: ET.Element) -> int:
+        """At least as many dashes as the line has."""
+        if not self.shortest or element.tag not in _LINES + _ANIMATIONS:
+            return 0
+        if own := element.get("pathLength"):
+            length = self._length(own)  # the dashes are measured in parts of this
+        elif element.tag in _ANIMATIONS:
+            values = ";".join(element.get(name, "") for name in _ANIMATION_VALUES).split(";")
+            shapes = [value for value in values if value.strip(_SPACES)[:1] in ("M", "m")]
+            length = max(map(_path_length, shapes), default=0) if shapes else 7 * self._most(values)
+        else:
+            length = self.in_styles + _path_length(element.get("d", ""))
+            length += _path_length("M" + element.get("points", ""))
+            for one, other in (("x1", "x2"), ("y1", "y2")):
+                length += self._length(element.get(one, "")) + self._length(element.get(other, ""))
+            for name, times in _AROUND.items():
+                length += times * self._length(element.get(name, ""))
+        dashes = length / self.shortest
+        return int(min(dashes, 1e9)) if math.isfinite(dashes) else 10**9
+
+    def _most(self, values: list[str]) -> float:
+        return max(map(self._length, values), default=0)
+
+
+def _path_length(path: str) -> float:
+    """At least the length of a path: a curve is never longer than the way by its handles."""
+    length = x = y = start_x = start_y = 0.0
+    for command, text in _PATH_PART_RE.findall(path):
+        kind = command.upper()
+        if kind == "Z":
+            length += abs(x - start_x) + abs(y - start_y)
+            x, y = start_x, start_y
+            continue
+        apart = _ARC_RE.sub(r" \1 \2 \3 \4 \5 \6 \7 ", text) if kind == "A" else text
+        numbers = [float(number) for number in _SIGNED_NUMBER_RE.findall(apart)]
+        takes = _TAKES[kind]
+        for index in range(0, len(numbers) - takes + 1, takes):
+            some = numbers[index : index + takes]
+            from_x, from_y = (x, y) if command.islower() else (0.0, 0.0)
+            if kind == "H":
+                steps = [(from_x + some[0], y)]
+            elif kind == "V":
+                steps = [(x, from_y + some[0])]
+            else:
+                pairs = some[5:] if kind == "A" else some
+                pairs = zip(pairs[::2], pairs[1::2], strict=True)
+                steps = [(from_x + dx, from_y + dy) for dx, dy in pairs]
+            way = 0.0
+            for next_x, next_y in steps:
+                way += math.hypot(next_x - x, next_y - y)
+                x, y = next_x, next_y
+            if kind == "M" and index == 0:
+                start_x, start_y = x, y
+                continue
+            if kind in "ST":
+                way *= 3  # the first handle isn't written: it mirrors the last one
+            elif kind == "A":
+                way = _arc_length(way, *map(abs, some[:2]), is_large=some[3] != 0)
+            length += way
+    return length
+
+
+def _arc_length(chord: float, one: float, other: float, *, is_large: bool) -> float:
+    """At least the length of an arc between two points, with these radii."""
+    if not one or not other:
+        return chord  # a straight line
+    longest = max(one, other)
+    ratio = longest / min(one, other)
+    around = 2 * math.pi * max(longest, chord * ratio)
+    return around if is_large else min(around, math.pi / 2 * chord * ratio)
+
+
+def _numbers(text: str) -> list[float]:
+    return [float(number) for number in _PATH_NUMBER_RE.findall(text)]
+
+
+# ---- which rule of a style sheet is for which element
+
+_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_STRING_RE = re.compile(r"\"[^\"\n{}]*\"|'[^'\n{}]*'")
+_RULES_RE = re.compile(r"(?:[^{}@;]++\{[^{}]*+\})*+\s*+")
+# A rule for a print-out, for dark mode or for an animation, with other rules inside.
+_AT_RULE_RE = re.compile(r"@[^{};]*+(?:;|\{(?:[^{}]++|\{[^{}]*+\})*+\})")
+# The last part of a plain selector: a name, classes and ids. It says which element is meant.
+_SELECTOR_RE = re.compile(r"([A-Za-z][\w-]*)?((?:[.#][\w-]+)*)")
+_EVERY = "*"
+
+
+def _rules(styles: list[str]) -> dict[str, str]:
+    """What the style sheets say, by the ``.class``, ``#id`` or name that an element must have.
+
+    What isn't a plain rule is there as :data:`_EVERY`, since it may be for any element.
+    """
+    rules: dict[str, list[str]] = {}
+    for style in styles:
+        whole = _COMMENT_RE.sub(" ", style)
+        css = _AT_RULE_RE.sub("", whole)
+        if set("\"'") & set(_STRING_RE.sub("", css)) or not _RULES_RE.fullmatch(css):
+            rules.setdefault(_EVERY, []).append(whole)
+            continue
+        if css != whole:
+            rules.setdefault(_EVERY, []).extend(_AT_RULE_RE.findall(whole))
+        for rule in css.split("}")[:-1]:
+            selectors, _, body = rule.partition("{")
+            for key in {_key(selector) for selector in selectors.split(",")}:
+                rules.setdefault(key, []).append(body)
+    return {key: ";".join(bodies) for key, bodies in rules.items()}
+
+
+def _key(selector: str) -> str:
+    parts = re.split(r"[\s>+~]+", selector.strip())
+    match = _SELECTOR_RE.fullmatch(parts[-1])
+    if not match or not match[0]:
+        return _EVERY
+    return re.findall(r"[.#][\w-]+", match[2])[-1] if match[2] else match[1]
 
 
 def _drawn(root: ET.Element) -> int:
-    """How many elements a browser may draw, counting every copy; never too few."""
+    """How many shapes a browser may draw, counting every copy; rather too many than too few."""
     by_id: dict[str, ET.Element] = {}
-    css = ""
+    styles: list[str] = []
     for element in root.iter():
         if name := element.get("id"):
             by_id.setdefault(name, element)
         if element.tag == f"{_SVG}style":
-            css += element.text or ""
+            styles.append(element.text or "")
+    rules = _rules(styles)
+    for_all = rules.pop(_EVERY, "")
+    dashes = _Dashes(root, "\n".join(styles))
 
     # An animation can stand apart from the line that it changes.
     animated: dict[ET.Element, int] = {}
@@ -500,31 +712,63 @@ def _drawn(root: ET.Element) -> int:
     # For each element, how many are drawn and the most points any line of them has.
     # None while it is being counted.
     counts: dict[ET.Element, tuple[int, int] | None] = {}
+    # The same for each style, which many elements can share: what its filters cost, and how
+    # much is drawn with what it names, all together and at each point of a line.
+    painting: dict[tuple[bool, str], tuple[int, int, int] | None] = {}
+    # Many elements can share one long filter, which is read only once.
+    cost_of = functools.cache(_filter_cost)
+
+    def paint(value: str, *, is_marker: bool) -> tuple[int, int, int]:
+        key = (is_marker, value)
+        if key in painting:
+            # One that is part of itself has no size: refuse it.
+            return painting[key] or (_MAX_DRAWN + 1, 0, 0)
+        painting[key] = None
+        cost = sum(_BLUR_COST if blur else _STEP_COST for blur in _FILTERS_RE.findall(value))
+        painted = 0
+        for reference, times in Counter(_REFERENCE_RE.findall(value)).items():
+            used = by_id.get(reference.strip(_SPACES))
+            if used is None or used.tag in _GRADIENTS:
+                continue  # a gradient draws nothing
+            if used.tag == f"{_SVG}filter":
+                cost += times * cost_of(used)
+            else:
+                painted += count(used)[0]
+        painting[key] = result = (cost, painted, painted if is_marker else 0)
+        return result
 
     def count(element: ET.Element | None) -> tuple[int, int]:
         if element is None:
             return (0, 0)
         if element in counts:
-            # One that is part of itself has no size: refuse it.
             return counts[element] or (_MAX_DRAWN + 1, 0)
         counts[element] = None
         parts = [count(child) for child in element]
-        if element.tag != f"{_SVG}a" and element.tag not in _ANIMATIONS:
+        is_copy = element.tag != f"{_SVG}a" and element.tag not in _ANIMATIONS
+        if is_copy:
             parts.append(count(by_id.get(_link(element))))
         own = 1 + (_points(element) + _letters_shown(element)) // _POINTS_PER_SHAPE
+        own += dashes.of(element) // _DASHES_PER_SHAPE
+
+        keys = [element.tag.removeprefix(_SVG), f"#{element.get('id', '')}"]
+        keys += (f".{name}" for name in set(element.get("class", "").split()))
+        values = [*element.attrib.items(), *(("style", rules[key]) for key in keys if key in rules)]
+        is_group = len(element) > 0 or bool(is_copy and _link(element))
+        if _is_layer([*values, ("style", for_all)], is_group=is_group):
+            own += _LAYER_COST
+        if element.get("attributeName", "").strip(_SPACES) == "opacity":
+            own += _LAYER_COST
         painted = 1
         marked = 0
-        for name, value in element.attrib.items():
-            own += _FILTER_COST * len(_BLUR_RE.findall(value))
-            for reference in _REFERENCE_RE.findall(value):
-                used = by_id.get(reference.strip(_SPACES))
-                if used is not None and used.tag == f"{_SVG}filter":
-                    own += _FILTER_COST * _steps(used)  # once for all that is inside
-                    continue
-                size = count(used)[0]
+        for name, value in values:
+            is_marker = "marker" in (value.lower() if name == "style" else name)
+            cost, size, at_points = paint(value, is_marker=is_marker)
+            own += cost  # once for all that is inside
+            if name in ("clip-path", "mask"):
+                own += size  # this too; anything else is passed on to what is inside
+            else:
                 painted += size
-                if "marker" in name or (name == "style" and "marker" in value.lower()):
-                    marked += size
+            marked += at_points
         points = max([_points(element), animated.get(element, 0), *(p for _, p in parts)])
         drawn = (own + sum(d for d, _ in parts)) * (painted + marked * points)
         result = (min(drawn, _MAX_DRAWN + 1), points)
@@ -532,20 +776,34 @@ def _drawn(root: ET.Element) -> int:
         return result
 
     drawn, points = count(root)
-    # A rule of a style sheet may apply anywhere, so each thing it paints with may be
-    # drawn for every element, and a marker at every point. A gradient draws nothing.
-    if "marker" not in css.lower():
+    # What may be for any element: each thing it paints with may be drawn for every one, and
+    # a marker at every point.
+    if "marker" not in for_all.lower():
         points = 0
-    painters = Counter(by_id.get(name.strip(_SPACES)) for name in _REFERENCE_RE.findall(css))
-    steps = len(_BLUR_RE.findall(css))
+    cost = sum(_BLUR_COST if blur else _STEP_COST for blur in _FILTERS_RE.findall(for_all))
+    painters = Counter(by_id.get(name.strip(_SPACES)) for name in _REFERENCE_RE.findall(for_all))
     for element, times in painters.items():
         if element is None or element.tag in _GRADIENTS:
             continue
         if element.tag == f"{_SVG}filter":
-            steps += times * _steps(element)  # a rule can apply the same filter again and again
+            cost += times * cost_of(element)
         else:
             drawn *= 1 + count(element)[0] * (1 + points)
-    return drawn * (1 + _FILTER_COST * steps)
+    return drawn * (1 + cost)
+
+
+def _is_layer(values: list[tuple[str, str]], *, is_group: bool) -> bool:
+    """Whether attributes and styles make a browser draw something apart first."""
+    for name, value in values:
+        blends, layers = _layers_in(value if name == "style" else name)
+        if blends or (is_group and layers):
+            return True
+    return False
+
+
+@functools.lru_cache(maxsize=1_000)
+def _layers_in(said: str) -> tuple[bool, bool]:
+    return bool(_BLEND_RE.search(said)), bool(_LAYER_RE.search(said))
 
 
 def _link(element: ET.Element) -> str:

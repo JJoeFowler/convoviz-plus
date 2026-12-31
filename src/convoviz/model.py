@@ -66,6 +66,7 @@ class PictureGroup:
     text: str
     pictures: tuple[WebPicture, ...]
     start: int = 0  # where ``text`` is in the block's text
+    in_table: bool = False  # in a cell of a table, which has to stay on one line
 
     @property
     def end(self) -> int:

@@ -31,8 +31,10 @@ from convoviz.assets import sniff_extension
 from convoviz.fsnames import safe_stem
 from convoviz.markdown import split_fenced
 from convoviz.model import (
+    AttachmentBlock,
     DocumentBlock,
     DrawingBlock,
+    FileTextBlock,
     ReasoningBlock,
     TextBlock,
     WebPicture,
@@ -53,7 +55,8 @@ PICTURE_HOST = "images.openai.com"
 _EXTENSIONS = frozenset({".png", ".jpg", ".gif", ".webp", ".avif"})
 _MAX_BYTES = 20 * 1024 * 1024
 _TIMEOUT_SECONDS = 20  # without any answer
-_DEADLINE_SECONDS = 60  # for one picture, however steadily it comes in
+# For one picture, however steadily it comes in; the last wait may end after it.
+_DEADLINE_SECONDS = 60
 _CHUNK_BYTES = 64 * 1024
 _DOWNLOADS_AT_ONCE = 6
 # After this many failures in a row without any answer, the computer is likely offline.
@@ -133,6 +136,7 @@ class WebPictures:
         self.fetch = fetch
         self._failures = 0
         self._gave_up = False
+        self._folders: dict[Path, dict[str, list[Path]]] = {}
 
     @property
     def wanted(self) -> bool:
@@ -152,10 +156,12 @@ class WebPictures:
         pictures = {p.key: p for m in all_messages(conversation) for p in _pictures(m)}
         if not pictures:
             return
-        beside = _already_there(folders)
         found: dict[str, list[Path]] = {}
         for key in pictures:
-            files = (beside.get(_identity(conversation, key, n)) for n in itertools.count())
+            files = (
+                self._already_there(folders, _identity(conversation, key, n))
+                for n in itertools.count()
+            )
             if there := [path for path in itertools.takewhile(bool, files) if path]:
                 found[key] = there
         if self.saved is not None:
@@ -174,6 +180,21 @@ class WebPictures:
         if self.wanted:
             self.diagnostics.count("web_pictures", shown.total())
             self.diagnostics.count("missing_web_pictures", len(pictures) - len(shown))
+
+    def _already_there(self, folders: list[Path], identity: str) -> Path | None:
+        """The file of a picture beside the notes in ``folders``, or None.
+
+        An earlier folder wins, but not with a file that can't be read or isn't a picture.
+        Many notes share a folder, so each is listed only once: what a run adds to it is for
+        a note that is done.
+        """
+        for folder in folders:
+            if folder not in self._folders:
+                self._folders[folder] = _by_identity(folder / PICTURES_DIR)
+            for path in self._folders[folder].get(identity, ()):
+                if _kind(path):
+                    return path
+        return None
 
     def _downloaded(self, pictures: list[WebPicture]) -> Iterator[tuple[str, bytes]]:
         waiting = [(p.key, p.address) for p in pictures if p.address]
@@ -237,21 +258,16 @@ def _path(conversation: Conversation, picture: WebPicture, number: int, extensio
     return f"{PICTURES_DIR}/{name}"
 
 
-def _already_there(folders: list[Path]) -> dict[str, Path]:
-    """The picture files beside the notes in ``folders``, by identity.
-
-    An earlier folder wins, but not with a file that can't be read or isn't a picture.
-    """
-    found: dict[str, Path] = {}
-    for folder in folders:
-        try:
-            files = sorted((folder / PICTURES_DIR).iterdir())
-        except OSError:
-            continue
-        for path in files:
-            identity = picture_identity(path)
-            if identity and identity not in found and _kind(path):
-                found[identity] = path
+def _by_identity(folder: Path) -> dict[str, list[Path]]:
+    """The files in a ``web-pictures`` folder, by the picture that their names say they are."""
+    found: dict[str, list[Path]] = {}
+    try:
+        files = sorted(folder.iterdir())
+    except OSError:
+        return found
+    for path in files:
+        if identity := picture_identity(path):
+            found.setdefault(identity, []).append(path)
     return found
 
 
@@ -269,24 +285,41 @@ def _kind(path: Path) -> str:
 
 _CHAT_ID_RE = re.compile(r'^conversation_id:\s*"?([\w-]+)"?\s*$', re.MULTILINE)
 _TURN_RE = re.compile(r"^## .+ · \d{4}-\d\d-\d\d \d\d:\d\d\s*$", re.MULTILINE)
-_IMAGE_RE = re.compile(r"!\[(?:\\.|[^\]\\\n])*\]\(([^)\n]*)\)")
+_IMAGE_RE = re.compile(r"!\[(?:\\.|[^\]\\\n]){0,2000}\]\(([^)\n]{0,2000})\)")
 _SAVED_PICTURE_RE = re.compile(r"files/web-image-\d{1,6}\.[a-z]{3,4}")
-_LINK_TARGET_RE = re.compile(r"\]\([^)\n]*\)")
+_LINK_TARGET_RE = re.compile(r"\]\([^)\n]{0,2000}\)")  # longer than any address
 _TAG_RE = re.compile(r"<[^<>]*>")
 _NOT_A_WORD_RE = re.compile(r"[\W_]+")
-# What the exporter adds to a reply: a folded quote for each search or tool, a link to each
-# source, and a list of files at the end.
+# What the exporter adds to a reply: a folded quote for each search or tool, the links to
+# sources in parentheses, the link to a picture it couldn't save or to a file it saved, and a
+# list of files at the end. Any other link is part of what the reply says.
+_LINK = r"\[(?:\\.|[^\[\]\\\n])*\]"
+_TARGET = r"\((?:[^()\n]|\([^()\n]*\))*\)"
+_FILE = rf"!?(?:{_LINK}\(files/|\[\[)[^\n]*|⚠️ [^\n]*"
+_FILES = rf"^\*\*[^*\n]+:\*\*\n(?:- (?:{_FILE})(?:\n|\Z))+\s*\Z"
+# The same after a prompt, where a file that wasn't saved is there by its name alone.
+_FILE_RE = re.compile(_FILE)
+_PROMPT_FILES_RE = re.compile(r"^\*\*[^*\n]+:\*\*\n((?:- [^\n]*(?:\n|\Z))+)\s*\Z", re.MULTILINE)
 _ADDED_RE = re.compile(
     r"^> ?\[![^\n]*(?:\n>[^\n]*)*"
-    r"|(?<!!)\[((?:\\.|[^\[\]\\\n])*)\]\([^)\n]*\)"
-    r"|^\*\*[^*\n]+:\*\*\n(?:- [^\n]*\n?)+\s*\Z",
+    rf"|\({_LINK}{_TARGET}(?:, {_LINK}{_TARGET})*\)"
+    rf"|(?<!!){_LINK}\(files/{_TARGET[2:]}"
+    rf"|(?<!!){_LINK}\(<[^>\n]*>\)"
+    rf"|{_FILES}",
     re.MULTILINE,
 )
+_NOTE_RE = re.compile(r" \([^()\n]*\)\Z")  # what it says of a file, after its name
+# What it writes in place of a picture that it couldn't save.
+_NOT_SAVED_RE = re.compile(r"^[ \t]*\*\[[^\n]*\]\*[ \t]*$", re.MULTILINE)
+# The end of a note in an Obsidian vault: a heading, a comment, and the user's own notes.
+_OWN_NOTES_RE = re.compile(r"^## [^\n]*\n+%% ai-chat-exporter:keep\b.*\Z", re.MULTILINE | re.DOTALL)
 _CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(?:[^\n]|\n(?![ \t]*\n))+?(?<!`)\1(?!`)")
 # The list of sources that convoviz itself puts after a reply.
 _SOURCES_RE = re.compile(r"\n\nSources: *\Z")
 # Letters a reply must have before it can be told from another.
 _ENOUGH = 30
+# More ways to read two versions than this are not worth following.
+_MAX_STATES = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,7 +334,7 @@ class _Words:
 class _Turn[T]:
     """A whole reply, all its messages together, and the prompt before it."""
 
-    prompt: str
+    prompts: frozenset[str]  # the text of it, in each way it may be read
     parts: list[_Words | T]
 
     def has_pictures(self) -> bool:
@@ -311,7 +344,7 @@ class _Turn[T]:
 
 @dataclass(slots=True)
 class _Match:
-    """Two versions of one reply: the pictures of each, by how many letters come before."""
+    """The pictures of two versions of one reply, by how many of its letters come before."""
 
     wanted: dict[int, list[WebPicture]] = field(default_factory=dict)
     there: dict[int, list[str]] = field(default_factory=dict)
@@ -351,8 +384,14 @@ class SavedChats:
             text = note.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return {}
-        texts = _TURN_RE.split(text)
-        turns = [_Turn(_words(a), _saved_parts(b)) for a, b in itertools.pairwise(texts)]
+        texts = _TURN_RE.split(_OWN_NOTES_RE.sub("", text))
+        # What is before the first turn is the note's own, and no prompt.
+        names = _file_names(conversation)
+        prompts = [frozenset({""}), *(_saved_prompt(text, names) for text in texts[1:])]
+        turns = [
+            _Turn(prompt, _saved_parts(text))
+            for prompt, text in zip(prompts, texts[1:], strict=False)
+        ]
         saved = [turn for turn in turns if turn.has_pictures()]
         ours = [turn for turn in _replies(conversation) if turn.has_pictures()]
         matches = {
@@ -380,15 +419,54 @@ def _words(text: str) -> str:
     return _NOT_A_WORD_RE.sub("", text).casefold()
 
 
+def _prompt(text: str) -> str:
+    """The text of a prompt. Only the space in it may differ: "C++" isn't "C#"."""
+    return " ".join(text.split())
+
+
+def _file_names(conversation: Conversation) -> frozenset[str]:
+    """The names of all the files in the conversation."""
+    names: set[str | None] = set()
+    for node in conversation.nodes.values():
+        for block in node.message.blocks if node.message else ():
+            if isinstance(block, AttachmentBlock):
+                names.add(block.attachment.name)
+            elif isinstance(block, FileTextBlock):
+                names.add(block.name)
+    return frozenset(name for name in names if name)
+
+
+def _saved_prompt(turn: str, names: frozenset[str]) -> frozenset[str]:
+    """The text of a saved prompt, and also without the list of its files if it has one."""
+    texts = {_prompt(turn)}
+    if match := _PROMPT_FILES_RE.search(turn):
+        items = [line.removeprefix("- ") for line in match[1].splitlines()]
+        if all(_FILE_RE.fullmatch(i) or i in names or _NOTE_RE.sub("", i) in names for i in items):
+            texts.add(_prompt(turn[: match.start()]))
+    return frozenset(texts)
+
+
 def _saved_parts(turn: str) -> list[_Words | str]:
-    """The words of a saved reply, and the file of each web picture where it is."""
+    """The words of a saved reply, and the file of each web picture where it is.
+
+    A picture that wasn't saved is there as an empty name, so that no other takes its place.
+    """
     parts: list[_Words | str] = []
 
     def add(text: str) -> None:
         position = 0
+        for match in _NOT_SAVED_RE.finditer(text):
+            add_words(text[position : match.start()])
+            parts.append("")
+            parts.extend(_some_words(match[0], optional=True))
+            position = match.end()
+        add_words(text[position:])
+
+    def add_words(text: str) -> None:
+        position = 0
         for match in _ADDED_RE.finditer(text):
             parts.extend(_some_words(text[position : match.start()]))
-            parts.extend(_some_words(match[1] or match[0], optional=True))
+            parts.extend(_some_words(match[0], optional=True))
             position = match.end()
         parts.extend(_some_words(text[position:]))
 
@@ -428,7 +506,7 @@ def _replies(conversation: Conversation) -> Iterator[_Turn[WebPicture]]:
         above = conversation.nodes.get(first.parent or "")
         if above is not None and not _is_prompt(above):
             continue
-        prompt = _words(above.message.text) if above and above.message else ""
+        prompt = frozenset({_prompt(above.message.text) if above and above.message else ""})
         paths: list[tuple[Node, ...]] = [] if _is_prompt(first) else [(first,)]
         while paths:
             path = paths.pop()
@@ -475,7 +553,7 @@ type _State = tuple[int, int, int, int]
 
 
 def _steps(ours: _Turn[WebPicture], saved: _Turn[str], state: _State) -> list[_State]:
-    """Where reading can go on from ``state``; the best way is the last one."""
+    """Where reading can go on from ``state``."""
     i, p, j, q = state
     a = ours.parts[i] if i < len(ours.parts) else None
     b = saved.parts[j] if j < len(saved.parts) else None
@@ -493,48 +571,71 @@ def _steps(ours: _Turn[WebPicture], saved: _Turn[str], state: _State) -> list[_S
     return steps
 
 
+def _ways(ours: _Turn[WebPicture], saved: _Turn[str]) -> set[_State]:
+    """Every state on a way to read both versions to their end; none if there is no way."""
+    end = (len(ours.parts), 0, len(saved.parts), 0)
+    before: dict[_State, list[_State]] = {(0, 0, 0, 0): []}
+    waiting: list[_State] = [(0, 0, 0, 0)]
+    while waiting:
+        state = waiting.pop()
+        for step in _steps(ours, saved, state):
+            if step not in before:
+                before[step] = []
+                waiting.append(step)
+            before[step].append(state)
+        if len(before) > _MAX_STATES:
+            return set()
+    good: set[_State] = set()
+    waiting = [end] if end in before else []
+    while waiting:
+        state = waiting.pop()
+        if state not in good:
+            good.add(state)
+            waiting += before[state]
+    return good
+
+
 def _same_reply(ours: _Turn[WebPicture], saved: _Turn[str]) -> _Match | None:
     """Where the pictures of both are, or None unless both are the same reply.
 
     Every word must be the same, in the same order. Only what one side is known to add or
-    to leave out may be missing on the other.
+    to leave out may be missing on the other. If that can be read in two ways that put a
+    picture in different places, neither is taken.
     """
-    if ours.prompt not in saved.prompt and saved.prompt not in ours.prompt:
+    if not ours.prompts & saved.prompts:
         return None
-    end = (len(ours.parts), 0, len(saved.parts), 0)
-    before: dict[_State, _State] = {}
-    waiting: list[_State] = [(0, 0, 0, 0)]
-    while waiting and waiting[-1] != end:
-        state = waiting.pop()
-        for step in _steps(ours, saved, state):
-            if step not in before:
-                before[step] = state
-                waiting.append(step)
-    if not waiting:
+    # How many letters that no version may lack come before each part of ours.
+    sure = [isinstance(part, _Words) and not part.optional for part in ours.parts]
+    lengths = (len(part.letters) if isinstance(part, _Words) else 0 for part in ours.parts)
+    before = [0, *itertools.accumulate(n * s for n, s in zip(lengths, sure, strict=True))]
+    if before[-1] < _ENOUGH or not (ways := _ways(ours, saved)):
         return None
-
-    way = [end]
-    while way[-1] in before:
-        way.append(before[way[-1]])
-    match = _Match()
-    for (i, p, j, q), (next_i, next_p, next_j, next_q) in itertools.pairwise(reversed(way)):
-        ours_moved, saved_moved = (i, p) != (next_i, next_p), (j, q) != (next_j, next_q)
-        part = ours.parts[i] if ours_moved else saved.parts[j]
+    places: dict[int, int] = {}
+    for i, p, j, _ in ways:
+        if j < len(saved.parts) and isinstance(saved.parts[j], str):
+            place = before[i] + (p if p and sure[i] else 0)
+            if places.setdefault(j, place) != place:
+                return None
+    match = _Match(letters=before[-1])
+    for number, part in enumerate(ours.parts):
         if isinstance(part, WebPicture):
-            match.wanted.setdefault(match.letters, []).append(part)
-        elif isinstance(part, str):
-            match.there.setdefault(match.letters, []).append(part)
-        elif ours_moved and saved_moved:
-            match.letters += (len(part.letters) if next_i > i else next_p) - p
-    return match if match.letters >= _ENOUGH else None
+            match.wanted.setdefault(before[number], []).append(part)
+    for number, part in enumerate(saved.parts):
+        if isinstance(part, str):
+            match.there.setdefault(places[number], []).append(part)
+    return match
 
 
 def _paired(match: _Match, folder: Path) -> dict[str, list[Path]]:
     """The files of the pictures that are in the same place in both."""
     there = match.there
+    # The exporter puts every picture that it can't place after all the words, also those the
+    # reply never shows. So one at the end says nothing about where it belongs, unless it can
+    # only be for the one place there is.
     if len(match.wanted) == 1 and list(there) == [match.letters]:
-        # The exporter puts a picture that it can't place after all the words.
         there = dict(zip(match.wanted, there.values(), strict=True))
+    else:
+        there = {place: files for place, files in there.items() if place != match.letters}
     found: dict[str, list[Path]] = {}
     for place, wanted in match.wanted.items():
         files = [folder / file for file in there.get(place, [])]

@@ -28,7 +28,7 @@ from convoviz.chatgpt.literals import (
     expanded,
     hold_literals,
     take_pictures,
-    without_marks,
+    without_strays,
 )
 from convoviz.markdown import link_url, map_prose, split_fenced
 from convoviz.model import CITE_CLOSE, CITE_OPEN, PictureGroup, Source, TextBlock, WebPicture
@@ -43,7 +43,12 @@ _OPEN, _SEP, _CLOSE = "\ue200", "\ue202", "\ue201"
 _MARKER_RE = re.compile(r"\ue200([A-Za-z_]+)((?:\ue202[^\ue200\ue201\ue202]*)*)\ue201")
 _PUA_RE = re.compile(r"[\ue200-\ue2ef]")  # those after it are the marks of ``literals``
 _BARE_CITE_RE = re.compile(r"cite(?:turn\d+[a-z_]+\d+(?:L\d+-L\d+)?)+")
-_LEGACY_MARKER_RE = re.compile(r"【\d+†[^】]{0,80}】")
+# An old marker right after the end of a code block, where it would keep the block open. So
+# would the end of a sentence after it, which says nothing by itself.
+_AFTER_FENCE_RE = re.compile(
+    r"^([ \t]*(?:>[ \t]*)*(?:`{3,}|~{3,}))[ \t]*(?:【\d+†[^】]{0,80}】[ \t]*)+[.,;:]?[ \t\r]*$",
+    re.MULTILINE,
+)
 _LEGACY_PLACEHOLDER_RE = re.compile(r"【\d+(?:†[^】]{0,80})?】")
 _ANY_MARKER_RE = re.compile(r"[\ue200-\ue2ff【]")
 _CITE_TAG_RE = re.compile(r"<Cite\s+refs?=([^<>]*?)/>")
@@ -111,8 +116,8 @@ def resolve_citations(
     if not text:
         return TextBlock(text)
     sources = _Sources()
-    text = without_marks(text).replace("\ue203", "").replace("\ue204", "")
-
+    # The numbers below count from the start of the reply as it was written, so until they
+    # are used no character may go, and nothing can be set aside.
     refs = meta.get("content_references")
     if isinstance(refs, list) and refs:
         spans = _content_reference_spans(text, refs, sources, diagnostics, pieces)
@@ -126,15 +131,15 @@ def resolve_citations(
     if isinstance(legacy, list) and legacy:
         text = _apply_spans(text, _legacy_spans(text, legacy, sources))
 
+    text = _without_highlights(without_strays(text))
     if _OPEN in text:
         lookup = _search_result_lookup(meta)
         products = _product_lookup(refs if isinstance(refs, list) else [])
         text = _MARKER_RE.sub(lambda m: _render_marker(m, lookup, products, sources), text)
 
-    # The numbers above count from the start of the reply as it was written, so nothing
-    # could be set aside before. A private-use character is never part of code, but all
-    # that comes now is about ordinary text. The same is true of an old marker with a dagger.
-    text = _LEGACY_MARKER_RE.sub("", _PUA_RE.sub("", text))
+    # A private-use character is never part of code. All that comes after this is about
+    # ordinary text only.
+    text = _AFTER_FENCE_RE.sub(r"\1", _PUA_RE.sub("", text))
     text = hold_literals(text, pieces)
 
     if "<Cite" in text:
@@ -147,8 +152,7 @@ def resolve_citations(
 
         text = map_prose(text, lambda segment: _CITE_TAG_RE.sub(cite, segment))
 
-    text = _LEGACY_PLACEHOLDER_RE.sub("", text)
-    text = _BARE_CITE_RE.sub("", text)
+    text = map_prose(text, lambda s: _BARE_CITE_RE.sub("", _LEGACY_PLACEHOLDER_RE.sub("", s)))
     text = _tidy_blank_lines(_collapse_repeats(text))
     if uncited := [f for f in footnote if not sources.known(f)]:
         text = text.rstrip() + "\n\nSources: " + sources.marker(uncited)
@@ -163,7 +167,7 @@ def pages_found(text: str, meta: dict[str, Any]) -> tuple[Source, ...]:
     """
     tags: list[str] = []
     if "<Cite" in text:
-        text = hold_literals(without_marks(text), Pieces())
+        text = hold_literals(without_strays(text), Pieces())
         map_prose(text, lambda prose: tags.extend(_CITE_TAG_RE.findall(prose)) or prose)
     lookup = _search_result_lookup(meta) if tags else {}
     if not any(token not in lookup for tag in tags for token in _TOKEN_RE.findall(tag)):
@@ -191,6 +195,11 @@ def _apply_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
         text = text[:start] + replacement + text[end:]
         last_start = start
     return text
+
+
+def _without_highlights(text: str) -> str:
+    """The text without the two characters that only mark a part of it."""
+    return text.replace("\ue203", "").replace("\ue204", "")
 
 
 def _is_quoted(text: str, span: tuple[int, int], code: LiteralRanges) -> bool:
@@ -596,7 +605,7 @@ def _product_list(payload: str, products: dict[str, dict[str, Any]]) -> str:
 
 
 def _entity_name(span: str) -> str | None:
-    match = _MARKER_RE.search(span)
+    match = _MARKER_RE.search(_without_highlights(span))
     if not match or match.group(1) != "entity":
         return None
     payload = match.group(2).lstrip(_SEP)

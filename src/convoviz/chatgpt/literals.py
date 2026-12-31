@@ -4,13 +4,15 @@ Everything that changes the text of a reply (citations, drafts, layout component
 lines) must leave these parts alone. So they are found first and set aside, each with a
 short mark in its place, and put back when the rest is done.
 
-The marks are private-use characters from ``\ue2f0`` on. ChatGPT's own markers use that
-range too, so :func:`without_marks` clears a reply of them before anything is set aside.
+A mark is a number between private-use characters from ``\ue2f0`` on. A reply can have such
+characters too, so each mark also has a key that is made up anew in every run: nothing in an
+export, however it is written there, can pass for a mark.
 """
 
 from __future__ import annotations
 
 import re
+import secrets
 from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
@@ -18,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 import orjson
 
 from convoviz.chatgpt.drawings import DrawingEnds
-from convoviz.markdown import fence_for, html_escaped
+from convoviz.markdown import LIST_MARKS_RE, fence_for, html_escaped
 from convoviz.model import DrawingBlock, PictureGroup
 
 if TYPE_CHECKING:
@@ -51,17 +53,19 @@ _NESTING_RE = re.compile(
 
 _HOLD_OPEN, _HOLD_CLOSE, _HOLD_INLINE = "\ue2f0", "\ue2f1", "\ue2f2"
 _PICTURE_OPEN, _PICTURE_TEXT, _PICTURE_CLOSE = "\ue2f3", "\ue2f4", "\ue2f5"
+_KEY = f"{secrets.randbelow(10**16):016d}"
 _MARKS_RE = re.compile(r"[\ue2f0-\ue2ff]")
 # The mark of a code block, a draft or a drawing.
-HELD_RE = re.compile(rf"{_HOLD_OPEN}(\d+){_HOLD_CLOSE}")
+HELD_RE = re.compile(rf"{_HOLD_OPEN}{_KEY}(\d+){_HOLD_CLOSE}")
 # The mark of text in the middle of a line.
-HELD_INLINE_RE = re.compile(rf"{_HOLD_OPEN}(\d+){_HOLD_INLINE}")
-_ANY_HELD_RE = re.compile(rf"{_HOLD_OPEN}(\d+)([{_HOLD_CLOSE}{_HOLD_INLINE}])")
+HELD_INLINE_RE = re.compile(rf"{_HOLD_OPEN}{_KEY}(\d+){_HOLD_INLINE}")
+_ANY_HELD_RE = re.compile(rf"{_HOLD_OPEN}{_KEY}(\d+)([{_HOLD_CLOSE}{_HOLD_INLINE}])")
 _PICTURE_RE = re.compile(
-    rf"{_PICTURE_OPEN}(\d+){_PICTURE_TEXT}([^{_PICTURE_CLOSE}]*){_PICTURE_CLOSE}"
+    rf"{_PICTURE_OPEN}{_KEY}(\d+){_PICTURE_TEXT}([^{_PICTURE_CLOSE}]*){_PICTURE_CLOSE}"
 )
-# What may come before a code block on its line: the marks of the lists and quotes it's in.
-_LIST_MARKS_RE = re.compile(r"[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+|>[ \t]*)*")
+_OUR_MARK_RE = re.compile(
+    rf"({_PICTURE_RE.pattern}|{_HOLD_OPEN}{_KEY}\d+[{_HOLD_CLOSE}{_HOLD_INLINE}])"
+)
 
 # Tags that never close make each look at the rest of the text; after this many, stop.
 _MAX_UNCLOSED = 20
@@ -94,18 +98,42 @@ class Pieces:
         """Set a piece aside; returns the mark that stands for it."""
         self.held.append(held)
         close = _HOLD_INLINE if held.is_inline else _HOLD_CLOSE
-        return f"{_HOLD_OPEN}{len(self.held) - 1}{close}"
+        return f"{_HOLD_OPEN}{_KEY}{len(self.held) - 1}{close}"
 
     def named(self, group: PictureGroup) -> str:
         """What the text says about ``group``, between marks."""
         self.pictures.append(group)
         number = len(self.pictures) - 1
-        return f"{_PICTURE_OPEN}{number}{_PICTURE_TEXT}{group.text}{_PICTURE_CLOSE}"
+        text = without_strays(group.text)  # a title could end the mark too early
+        return f"{_PICTURE_OPEN}{_KEY}{number}{_PICTURE_TEXT}{text}{_PICTURE_CLOSE}"
+
+    def in_table(self, text: str) -> None:
+        """Remember that the web pictures named in ``text`` are in a cell of a table."""
+        for match in _PICTURE_RE.finditer(text):
+            number = int(match[1])
+            self.pictures[number] = replace(self.pictures[number], in_table=True)
 
 
 def without_marks(text: str) -> str:
     """The text without the marks of web pictures, or any other character of a mark."""
     return _MARKS_RE.sub("", _PICTURE_RE.sub(r"\2", text))
+
+
+def without_strays(text: str) -> str:
+    """The text without the characters of marks, except in the marks that are ours."""
+    if not _MARKS_RE.search(text):
+        return text
+    out: list[str] = []
+    position = 0
+    for match in _OUR_MARK_RE.finditer(text):
+        out += [_MARKS_RE.sub("", text[position : match.start()]), match[0]]
+        position = match.end()
+    return "".join(out) + _MARKS_RE.sub("", text[position:])
+
+
+def shown_length(text: str) -> int:
+    """How long the text is without its marks."""
+    return len(without_marks(_ANY_HELD_RE.sub("", text)))
 
 
 # --------------------------------------------------------------------------- setting aside
@@ -387,7 +415,7 @@ def split_held(
         if not this.is_inline:
             # Its first line stands where the marker is, and the others go below it.
             line = text[text.rfind("\n", 0, match.start()) + 1 : match.start()]
-            column = len(line) if _LIST_MARKS_RE.fullmatch(line) else 0
+            column = len(line) if LIST_MARKS_RE.fullmatch(line) else 0
             piece = _shifted(piece, column - this.indent)
         prose.append(piece)
     out.append("".join(prose) + text[position:])
@@ -416,11 +444,12 @@ def take_pictures(text: str, pieces: Pieces, key: str) -> tuple[str, tuple[Pictu
     for match in _PICTURE_RE.finditer(text):
         before = without_marks(text[position : match.start()])
         position = match.end()
-        pictures = pieces.pictures[int(match[1])].pictures
+        group = pieces.pictures[int(match[1])]
+        pictures = group.pictures
         if not pictures[0].key:
             pictures = (replace(pictures[0], key=f"{key}-{unnamed}"),)
             unnamed += 1
-        groups.append(PictureGroup(match[2], pictures, length + len(before)))
+        groups.append(PictureGroup(match[2], pictures, length + len(before), group.in_table))
         length = groups[-1].end
         out += [before, match[2]]
     out.append(without_marks(text[position:]))

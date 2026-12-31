@@ -66,6 +66,51 @@ def close_fences(text: str) -> str:
 _INLINE_CODE_RE = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)", re.DOTALL)
 
 
+# What may come before anything on its line: the marks of the lists and quotes it's in.
+LIST_MARKS_RE = re.compile(r"[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+|>[ \t]*)*")
+
+
+# The line below the head of a table. There is no other sign of a table without outer pipes.
+_TABLE_LINE_RE = re.compile(
+    r"[ \t>]*+\|?(?:[ \t]*+:?-+:?[ \t]*+\|)+(?:[ \t]*+:?-+:?)?[ \t]*+\|?\s*"
+)
+
+
+# A line that ends a table without an empty one: a heading, a list or a code block.
+_NO_ROW_RE = re.compile(r"[ \t>]*+(?:#{1,6}[ \t]|[-*+][ \t]|\d{1,9}[.)][ \t]|```|~~~)")
+_MAX_ROWS = 1_000  # of a table without outer pipes
+
+
+def is_in_table(before: str, after: str) -> bool:
+    """Whether what stands between ``before`` and ``after`` is in a row of a table.
+
+    What is alone on its line isn't: it was meant to be below the table.
+    """
+    *above, line = before.rsplit("\n", 1)
+    if line.lstrip().startswith("|"):
+        return True
+    rest, _, below = after.partition("\n")
+    if not (line + rest).strip(" \t\r>"):
+        return False
+    if "|" in line + rest and _TABLE_LINE_RE.fullmatch(below.partition("\n")[0]):
+        return True
+    # Every line from there down to this one is a row, up to the first empty one.
+    end = len(above[0]) if above and not _NO_ROW_RE.match(line) else 0
+    for _ in range(_MAX_ROWS):
+        if end <= 0:
+            break
+        start = before.rfind("\n", 0, end) + 1
+        row = before[start:end]
+        if not row.strip(" \t\r>"):
+            return False
+        if _TABLE_LINE_RE.fullmatch(row):
+            return True
+        if _NO_ROW_RE.match(row):
+            return False
+        end = start - 1
+    return False
+
+
 def map_prose(text: str, *transforms: Callable[[str], str]) -> str:
     """Apply ``transforms``, in order, to everything except fenced and inline code.
 
@@ -93,6 +138,32 @@ def map_prose(text: str, *transforms: Callable[[str], str]) -> str:
             position = match.end()
         out.append(apply(chunk[position:]))
     return "".join(out)
+
+
+# A pipe that isn't escaped: the backslashes before it, if any, escape each other.
+_BARE_PIPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\|")
+
+
+def pipes_escaped(text: str) -> str:
+    """The text for a cell of a table, where a pipe would start the next cell.
+
+    In code a backslash is part of the code, so there every pipe gets one more.
+    """
+    out: list[str] = []
+    position = 0
+    for match in _INLINE_CODE_RE.finditer(text):
+        out.append(_prose_pipes_escaped(text[position : match.start()]))
+        out.append(match[0].replace("|", "\\|"))
+        position = match.end()
+    out.append(_prose_pipes_escaped(text[position:]))
+    return "".join(out)
+
+
+def _prose_pipes_escaped(text: str) -> str:
+    # In math, a pipe with a backslash is a double line. The table would take the backslash
+    # away, and leave a single one.
+    text = _INLINE_MATH_RE.sub(lambda m: m[0].replace("\\|", "\\Vert "), text)
+    return _BARE_PIPE_RE.sub(r"\1\\|", text)
 
 
 _DISPLAY_MATH_RE = re.compile(r"\\\[(.+?)\\\]", re.DOTALL)

@@ -516,6 +516,34 @@ def test_a_reply_cannot_forge_the_marks_of_what_is_set_aside() -> None:
     assert not any("\ue2f0" <= char <= "\ue2ff" for char in _note(text))
 
 
+@pytest.mark.parametrize("number", [0, 999])
+def test_a_mark_that_appears_only_when_a_value_is_read_is_text(number: int) -> None:
+    forged = rf"\ue2f3{number}\ue2f4fake\ue2f5 \ue2f0{number}\ue2f1"
+    markup = f'Before <Entity value={{"{forged}"}}/> after.\n\n<AsyncImage query="a dog"/>'
+    shown = f"Before {number}fake {number} after.\n\n*(A picture from the web was here: a dog.)*"
+    assert _note(markup) == shown
+
+
+def test_code_in_a_caption_or_a_picture_is_put_back() -> None:
+    drawing = '<svg viewBox="0 0 9 9"><rect width="3" height="3"/></svg>'
+    blocks = _blocks(f"Look.\n\n{drawing}\n<caption>The `x` axis</caption>\n\nBye.")
+    (caption,) = [block.caption for block in blocks if isinstance(block, DrawingBlock)]
+    assert caption.replace("\\", "") == "The `x` axis"
+    shown = _note('Look.\n\n<AsyncImage query="a `b` dog"/>').replace("\\", "")
+    assert shown.endswith("*(A picture from the web was here: a `b` dog.)*")
+
+
+def test_a_double_line_in_the_math_of_a_table_stays_double() -> None:
+    row = r"<table-cell>\(\|x\| + |y|\)</table-cell><table-cell>a | b</table-cell>"
+    note = _note(f"<table><table-row>{row}</table-row></table>")
+    assert r"$\Vert x\Vert  + \|y\|$ | a \| b |" in note
+
+
+def test_a_mark_in_the_details_of_an_export_is_text() -> None:
+    ref = {"type": "alt_text", "matched_text": "HERE", "alt": "\ue2f30\ue2f4x\ue2f5\ue2f00\ue2f1"}
+    assert _note("Before HERE after.", {"content_references": [ref]}) == "Before 0x0 after."
+
+
 # -------------------------------------------------------------------- lost words
 
 

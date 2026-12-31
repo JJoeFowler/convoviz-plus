@@ -20,6 +20,7 @@ import pytest
 from factory import ConversationBuilder, write_export
 
 from convoviz import cli
+from convoviz import pictures as pictures_module
 from convoviz.chatgpt.citations import render_text
 from convoviz.config import ConfigError, load_config
 from convoviz.diagnostics import Diagnostics
@@ -508,12 +509,12 @@ def _dogs(*replies: str, branches: bool = False) -> ConversationBuilder:
     return builder
 
 
-def _chat_with(folder: Path, reply: str) -> Path:
+def _chat_with(folder: Path, reply: str, prompt: str = "dogs") -> Path:
     (folder / "files").mkdir(parents=True)
     for number in range(1, 5):
         (folder / "files" / f"web-image-0{number}.jpg").write_bytes(JPG + str(number).encode())
     (folder / "Chat.md").write_text(
-        f"---\nconversation_id: {CHAT}\n---\n\n## User · 2026-12-15 12:24\n\ndogs\n\n"
+        f"---\nconversation_id: {CHAT}\n---\n\n## User · 2026-12-15 12:24\n\n{prompt}\n\n"
         f"## ChatGPT · 2026-12-15 12:24\n\n{reply}\n",
         encoding="utf-8",
     )
@@ -535,8 +536,58 @@ def test_two_messages_of_one_reply_with_a_picture_missing(tmp_path: Path) -> Non
         f'{TERRIERS}\n\n<AsyncImage query="terrier"/>',
         f'{MASTIFFS}\n\n<AsyncImage query="mastiff"/>',
     )
+    # The picture at the end can be the mastiff, or one that the exporter couldn't place.
     saved = f"{TERRIERS}\n\n{MASTIFFS}\n\n{_image(1)}"
-    assert _shown(tmp_path, builder, saved) == {"mastiff": "1"}
+    assert _shown(tmp_path, builder, saved) == {}
+
+
+def test_a_picture_that_was_not_saved_keeps_its_place(tmp_path: Path) -> None:
+    builder = _dogs(
+        f'{TERRIERS}\n\n<AsyncImage query="terrier"/>\n\n{MASTIFFS}\n\n'
+        '<AsyncImage query="mastiff"/>\n\nBoth are dogs.'
+    )
+    saved = f"{TERRIERS}\n\n*[A terrier]*\n\n{MASTIFFS}\n\n{_image(2)}\n\nBoth are dogs."
+    assert _shown(tmp_path, builder, saved) == {"mastiff": "2"}
+
+
+@pytest.mark.parametrize(
+    "added",
+    [
+        " ([Dog](https://a.example/Dog_(animal)))",
+        " ([Dog](https://a.example/Dog_(animal)), [Cat](https://a.example/cat))",
+        "\n\n[Diagram 1](files/diagram-01.svg.txt)",
+    ],
+)
+def test_what_the_exporter_adds_may_be_missing(tmp_path: Path, added: str) -> None:
+    builder = _dogs(f'{TERRIERS}\n\n<AsyncImage query="A"/>\n\n{MASTIFFS}')
+    saved = f"{TERRIERS}{added}\n\n{_image(1)}\n\n{MASTIFFS}"
+    assert _shown(tmp_path, builder, saved) == {"A": "1"}
+
+
+def test_the_last_reply_of_a_note_in_a_vault_is_found(tmp_path: Path) -> None:
+    builder = _dogs(f'{TERRIERS}\n\n## Size\n\n<AsyncImage query="A"/>\n\n{MASTIFFS}')
+    own = "## My notes\n\n%% ai-chat-exporter:keep What is below stays. %%\n\nI like dogs."
+    saved = f"{TERRIERS}\n\n## Size\n\n{_image(1)}\n\n{MASTIFFS}\n\n{own}"
+    assert _shown(tmp_path, builder, saved) == {"A": "1"}
+
+
+def test_versions_that_can_be_read_in_too_many_ways_are_not_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builder = _dogs(f'{TERRIERS}\n\n<AsyncImage query="A"/>\n\n{MASTIFFS}')
+    saved = f"{TERRIERS}\n\n{_image(1)}\n\n{MASTIFFS}"
+    monkeypatch.setattr(pictures_module, "_MAX_STATES", 2)
+    assert _shown(tmp_path, builder, saved) == {}
+
+
+def test_the_name_of_a_picture_has_no_trace_of_what_was_set_aside(tmp_path: Path) -> None:
+    builder = _dogs(f'{TERRIERS}\n\n<AsyncImage query="a `b` dog"/>')
+    saved = _chat_with(tmp_path / "chats", f"{TERRIERS}\n\n{_image(1)}")
+    out, _ = _run(tmp_path, builder, saved_chats=saved)
+    (picture,) = _saved(out)
+    assert picture.name.startswith("a `b` dog (")
+    (note,) = (out / "conversations").rglob("*.md")
+    assert re.search(r"!\[a \\?`b\\?` dog\]\(", note.read_text(encoding="utf-8"))
 
 
 def test_a_group_takes_all_the_pictures_where_it_was(tmp_path: Path) -> None:
@@ -610,7 +661,7 @@ def test_a_chat_with_many_pictures_stops_early_without_a_connection(tmp_path: Pa
 def test_a_picture_the_exporter_put_after_the_words(tmp_path: Path) -> None:
     one = f'{TERRIERS}\n\n<AsyncImage query="A"/>\n\n{MASTIFFS}'
     saved = (
-        f"> [!info]- Web search\n> - dogs\n\n{TERRIERS} [a.example](https://a.example/x)\n\n"
+        f"> [!info]- Web search\n> - dogs\n\n{TERRIERS} ([a.example](https://a.example/x))\n\n"
         f"{MASTIFFS}\n\n{_image(1)}"
     )
     assert _shown(tmp_path / "one", _dogs(one), saved) == {"A": "1"}
@@ -704,3 +755,304 @@ def test_a_missing_folder_of_saved_chats_stops_the_run(
     assert cli.app(args, result_action="return_value") != 0
     assert "There is no folder" in "".join(capsys.readouterr())
     assert not (tmp_path / "out").exists()
+
+
+def _in_a_table(tmp_path: Path, saved: str) -> list[str]:
+    """The lines of a table that has two pictures in one of its cells."""
+    markup = (
+        "<table><table-row><table-cell>Dogs</table-cell><table-cell>Weight</table-cell>"
+        '</table-row><table-row><table-cell>Terrier <AsyncImageGroup query={["a | b"]}/>'
+        f"</table-cell><table-cell>9 kg</table-cell></table-row></table>\n\n{TERRIERS}"
+    )
+    chats = _chat_with(tmp_path / "chats", saved)
+    out, _ = _run(tmp_path, _dogs(markup), saved_chats=chats)
+    (note,) = (out / "conversations").rglob("*.md")
+    lines = note.read_text(encoding="utf-8").split("\n")
+    start = next(i for i, line in enumerate(lines) if line.startswith("|"))
+    return lines[start : lines.index("", start)]
+
+
+def test_pictures_in_a_table_stay_in_their_cell(tmp_path: Path) -> None:
+    words = f"Dogs Weight Terrier {_image(1)} {_image(2)} 9 kg {TERRIERS}"
+    lines = _in_a_table(tmp_path, words)
+    assert len(lines) == 4
+    assert re.fullmatch(
+        r"\| Terrier<br>!\[a \\\| b\]\(\S+\)<br>!\[a \\\| b\]\(\S+\) \| 9 kg \|", lines[3]
+    )
+
+
+def test_pictures_in_a_table_that_were_not_found_are_named_there(tmp_path: Path) -> None:
+    lines = _in_a_table(tmp_path, "Another chat.")
+    assert len(lines) == 4
+    assert "were here" in lines[3]
+    assert lines[3].endswith("| 9 kg |")
+
+
+def test_links_and_pictures_in_a_table_stay_on_its_line(tmp_path: Path) -> None:
+    builder = ConversationBuilder(conversation_id=CHAT)
+    builder.user("show me")
+    images = [
+        _picture("Red | dark", "https://a.example/red", f"{HOST}red"),
+        _picture("Blue", "https://b.example/blue", f"{HOST}blue"),
+    ]
+    cells = f"<table-cell>{MARK}</table-cell><table-cell>9 kg</table-cell>"
+    ref = {"type": "image_group", "images": images}
+    builder.assistant(
+        f"<table><table-row>{cells}</table-row></table>", metadata={"content_references": [ref]}
+    )
+    fetch = _answers({f"{HOST}red": PNG, f"{HOST}blue": _gone(f"{HOST}blue")})
+    text, _, _ = _write(tmp_path, builder, online=True, fetch=fetch)
+    (line,) = [line for line in text.split("\n") if "9 kg" in line]
+    assert re.fullmatch(
+        r"\| !\[Red \\\| dark\]\([^ ]+\)<br>\*\[Red \\\| dark\]\(\S+\)\*<br>"
+        r"- \[Blue\]\(\S+\) \| 9 kg \|",
+        line,
+    )
+
+
+def test_pictures_in_a_list_stay_in_its_item(tmp_path: Path) -> None:
+    builder = _dogs(
+        f'<list><list-item>{TERRIERS}\n\n<AsyncImageGroup query={{["terrier"]}}/></list-item>'
+        f"<list-item>{MASTIFFS}</list-item></list>"
+    )
+    saved = _chat_with(tmp_path / "chats", f"{TERRIERS} {_image(1)} {_image(2)} {MASTIFFS}")
+    out, _ = _run(tmp_path, builder, saved_chats=saved)
+    (note,) = (out / "conversations").rglob("*.md")
+    lines = note.read_text(encoding="utf-8").split("\n")
+    assert len([line for line in lines if line.startswith("  ![terrier](")]) == 2
+
+
+@pytest.mark.parametrize(
+    ("before", "below"), [("- Dogs: ", "  "), ("> Dogs: ", "> "), ("> 1. Dogs: ", ">    ")]
+)
+def test_pictures_after_words_stay_in_their_list_or_quote(
+    tmp_path: Path, before: str, below: str
+) -> None:
+    lines = _group_in(tmp_path, before, "")
+    assert lines[0].startswith(f"{before}![terrier](")
+    assert lines[1].startswith(f"{below}![terrier](")
+
+
+def test_pictures_in_a_plain_table_stay_on_its_line(tmp_path: Path) -> None:
+    (line,) = _group_in(tmp_path, "| Dog | Weight |\n|---|---|\n| ", " | 9 kg |")
+    assert re.fullmatch(r"\| !\[terrier\]\(\S+\)<br>!\[terrier\]\(\S+\) \| 9 kg \|", line)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("Dog | Weight\n---|---\nHusky | 20 kg\nTerrier ", " | 9 kg"),
+        ("Terrier ", " | 9 kg\n---|---\nHusky | 20 kg"),
+    ],
+    ids=["row", "head"],
+)
+def test_pictures_in_a_table_without_outer_lines_stay_on_its_line(
+    tmp_path: Path, before: str, after: str
+) -> None:
+    (line,) = _group_in(tmp_path, before, after)
+    words = before.rpartition("\n")[2] + "@" + after.partition("\n")[0]
+    picture = r"!\[terrier\]\(\S+\)"
+    assert re.fullmatch(re.escape(words).replace("@", f"{picture}<br>{picture}"), line)
+
+
+def test_words_with_a_line_between_them_are_no_table(tmp_path: Path) -> None:
+    table = "Dog | Weight\n---|---\nHusky | 20 kg"
+    for number, between in enumerate(["\n\nThis | that: ", "\n### Dogs: ", "\n"]):
+        assert len(_group_in(tmp_path / str(number), f"{table}{between}", "")) == 2
+
+
+def test_a_picture_right_below_a_table_is_not_a_row_of_it(tmp_path: Path) -> None:
+    builder = _dogs('| a | b |\n|---|---|\n| 1 | 2 |\n<AsyncImage query="A"/>\n\nBye.')
+    text, _, _ = _write(tmp_path, builder)
+    assert "| 1 | 2 |\n\n*(A picture from the web was here: A.)*\n\nBye." in text
+
+
+PROMPTS = [
+    ("dogs C++", "dogs C#"),
+    ("dogs <husky>", "dogs <malamute>"),
+    ("dogs \N{DOG FACE}", "dogs \N{WOLF FACE}"),
+    ("dogs", "dogs\n\n**Breeds:**\n- Malamute"),
+    ("dogs", "Dogs"),
+]
+
+
+@pytest.mark.parametrize(("ours", "saved"), PROMPTS)
+def test_a_reply_to_another_prompt_is_another_reply(tmp_path: Path, ours: str, saved: str) -> None:
+    reply = f'{TERRIERS}\n\n<AsyncImage query="A"/>'
+    text = f"{TERRIERS}\n\n{_image(1)}"
+    for name, prompt, there in (("same", ours, {"A": "1"}), ("other", saved, {})):
+        builder = ConversationBuilder(conversation_id=CHAT)
+        builder.user(ours)
+        builder.assistant(reply)
+        chats = _chat_with(tmp_path / name / "chats", text, prompt)
+        out, _ = _run(tmp_path / name, builder, saved_chats=chats)
+        assert {p.name[0]: p.read_bytes()[-1:].decode() for p in _saved(out)} == there
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "[a \\[b\\].pdf](files/a%20%5Bb%5D.pdf) (text only)",
+        "![[files/a.png]]",
+        "⚠️ a.pdf — could not download: 404",
+        "a.pdf",
+        "a.pdf (text only)",
+    ],
+)
+def test_the_files_of_a_prompt_are_not_part_of_it(tmp_path: Path, item: str) -> None:
+    builder = ConversationBuilder(conversation_id=CHAT)
+    attachment = {"id": "file-1", "name": "a.pdf", "mime_type": "application/pdf"}
+    builder.user("dogs", metadata={"attachments": [attachment]})
+    builder.assistant(f'{TERRIERS}\n\n<AsyncImage query="A"/>')
+    prompt = f"dogs\n\n**Files:**\n- {item}"
+    chats = _chat_with(tmp_path / "chats", f"{TERRIERS}\n\n{_image(1)}", prompt)
+    out, _ = _run(tmp_path, builder, saved_chats=chats)
+    assert len(_saved(out)) == 1
+
+
+def test_a_list_at_the_end_of_a_reply_is_part_of_it(tmp_path: Path) -> None:
+    reply = f'{TERRIERS}\n\n<AsyncImage query="A"/>'
+    builder = _dogs(reply)
+    image = f"{TERRIERS}\n\n{_image(1)}"
+    files = f"{image}\n\n**Files:**\n- [a.pdf](files/a.pdf)\n- ⚠️ b.pdf — could not download: 404"
+    assert _shown(tmp_path / "files", builder, files) == {"A": "1"}
+    assert _shown(tmp_path / "words", builder, f"{image}\n\n**Breeds:**\n- Malamute") == {}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "**Options:**\n" + "- Name - what it is\n" * 20_000 + "\nBye.",
+        "**Options:**\n" + "- [a](files/b) - c\n" * 20_000 + "\nBye.",
+        "](" * 50_000,
+        "![a](" * 50_000,
+    ],
+    ids=["list", "files", "links", "pictures"],
+)
+def test_a_long_saved_reply_is_read_quickly(text: str) -> None:
+    start = time.perf_counter()
+    pictures_module._saved_parts(text)
+    pictures_module._saved_prompt(text, frozenset())
+    assert time.perf_counter() - start < 10
+
+
+def _group_in(tmp_path: Path, before: str, after: str) -> list[str]:
+    """The lines with pictures, of two that a reply shows between ``before`` and ``after``."""
+    builder = _dogs(
+        f'{TERRIERS}\n\n{before}<AsyncImageGroup query={{["terrier"]}}/>{after}\n\n{MASTIFFS}'
+    )
+    text = f"{TERRIERS}\n\n{before}{_image(1)} {_image(2)}{after}\n\n{MASTIFFS}"
+    out, _ = _run(tmp_path, builder, saved_chats=_chat_with(tmp_path / "chats", text))
+    (note,) = (out / "conversations").rglob("*.md")
+    return [line for line in note.read_text(encoding="utf-8").split("\n") if "![" in line]
+
+
+@pytest.mark.parametrize(
+    ("ours", "saved", "is_same"),
+    [
+        ("dogs", "dogs", True),
+        ("dogs", "dogs  \n", True),
+        ("dogs", "Dogs!", False),
+        ("dogs", "dogs\n\n**Files:**\n- [a.pdf](files/a.pdf)", True),
+        ("dogs, a husky", "dogs", False),
+        ("dogs", "dogs, a husky", False),
+        ("dogs", "", False),
+    ],
+)
+def test_a_picture_needs_the_same_prompt(
+    tmp_path: Path, ours: str, saved: str, *, is_same: bool
+) -> None:
+    builder = ConversationBuilder(conversation_id=CHAT)
+    builder.user(ours)
+    builder.assistant(f'{TERRIERS}\n\n<AsyncImage query="A"/>')
+    chats = _chat_with(tmp_path / "chats", f"{TERRIERS}\n\n{_image(1)}")
+    text = (chats / "Chat.md").read_text(encoding="utf-8").replace("\ndogs\n", f"\n{saved}\n")
+    (chats / "Chat.md").write_text(text, encoding="utf-8")
+    out, _ = _run(tmp_path, builder, saved_chats=chats)
+    assert bool(_saved(out)) == is_same
+
+
+def test_a_link_that_is_part_of_the_reply_must_be_the_same(tmp_path: Path) -> None:
+    reply = f'{TERRIERS} See [{{}}](https://a.example).\n\n<AsyncImage query="A"/>'
+    saved = f"{TERRIERS} See [Malamute](https://a.example).\n\n{_image(1)}"
+    assert _shown(tmp_path / "one", _dogs(reply.format("Malamute")), saved) == {"A": "1"}
+    assert _shown(tmp_path / "two", _dogs(reply.format("Husky")), saved) == {}
+    without = f'{TERRIERS} See.\n\n<AsyncImage query="A"/>'
+    assert _shown(tmp_path / "three", _dogs(without), saved) == {}
+
+
+def test_a_place_that_can_be_read_in_two_ways_gets_no_picture(tmp_path: Path) -> None:
+    # The saved picture is between two equal sentences, and one of them may be an addition.
+    builder = _dogs(f'{TERRIERS}\n\nWoof.\n\n<AsyncImage query="A"/>\n\nWoof.')
+    link = "([Woof](https://a.example))"
+    clear = f"{TERRIERS}\n\nWoof.\n\n{_image(1)}\n\nWoof."
+    assert _shown(tmp_path / "clear", builder, clear) == {"A": "1"}
+    doubt = f"{TERRIERS}\n\n{link}\n\n{_image(1)}\n\n{link}\n\nWoof."
+    assert _shown(tmp_path / "doubt", builder, doubt) == {}
+
+
+def test_a_title_that_changes_only_in_case_keeps_the_only_copy(tmp_path: Path) -> None:
+    def lake(title: str) -> ConversationBuilder:
+        builder = ConversationBuilder(conversation_id=CHAT)
+        builder.user("show me")
+        images = [_picture(title, "https://a.example/lake", f"{HOST}lake")]
+        ref = {"type": "image_group", "images": images}
+        builder.assistant(MARK, metadata={"content_references": [ref]})
+        return builder
+
+    _write(tmp_path, lake("Lake"), online=True, fetch=_answers({f"{HOST}lake": PNG}))
+    for _ in range(3):
+        text, saved, _ = _write(tmp_path, lake("lake"), fetch=_never)
+        assert len(saved) == 1
+        (link,) = re.findall(r"!\[lake\]\((web-pictures/[^)]*)\)", text)
+        (note,) = (tmp_path / "out" / "conversations").rglob("*.md")
+        assert (note.parent / unquote(link)).read_bytes() == PNG
+        # The link has the very name of the file, or it would lead nowhere on Linux.
+        names = [path.name for path in (note.parent / "web-pictures").iterdir()]
+        assert names == [unquote(link).split("/")[1]]
+
+
+def test_a_folder_of_pictures_is_listed_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builders = []
+    for number in range(8):
+        builder = ConversationBuilder(conversation_id=f"0000000{number}{CHAT[8:]}")
+        builder.user("show me")
+        images = [_picture("Red", "https://a.example/red", f"{HOST}red")]
+        ref = {"type": "image_group", "images": images}
+        builder.assistant(MARK, metadata={"content_references": [ref]})
+        builders.append(builder.build())
+    source = ExportSource.open(write_export(tmp_path / "e.zip", builders), tmp_path)
+    export = load_export([source], Diagnostics())
+
+    def write(**options: Any) -> None:
+        pictures = WebPictures(Diagnostics(), **options)
+        options_ = RenderOptions(timezone=UTC)
+        Writer(tmp_path / "out", options_, Diagnostics(), pictures=pictures).write(export)
+
+    write(online=True, fetch=_answers({f"{HOST}red": PNG}))
+    opened: list[Path] = []
+    kind = pictures_module._kind
+    monkeypatch.setattr(pictures_module, "_kind", lambda path: opened.append(path) or kind(path))
+    write(fetch=_never)
+    assert len(_saved(tmp_path / "out")) == 8
+    assert len(opened) <= 3 * 8  # and not once for each picture in the folder, each time
+
+
+def test_a_large_saved_picture_is_never_whole_in_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builder = _dogs(f'{TERRIERS}\n\n<AsyncImage query="A"/>')
+    chats = _chat_with(tmp_path / "chats", f"{TERRIERS}\n\n{_image(1)}")
+    read_bytes = Path.read_bytes
+
+    def read(path: Path) -> bytes:
+        assert path.suffix != ".jpg"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    for layout in ("year", "year", "month"):
+        out, _ = _run(tmp_path, builder, saved_chats=chats, layout=layout)
+    monkeypatch.undo()
+    assert [p.read_bytes() for p in _saved(out)] == [JPG + b"1"]

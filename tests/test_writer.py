@@ -637,3 +637,33 @@ def test_a_note_that_cannot_be_written_keeps_its_drawings(run, monkeypatch) -> N
     assert not note.exists()
     assert not drawing.exists()  # both were moved
     assert len(_drawings(out)) == 1
+
+
+def test_a_document_renamed_only_in_case_is_kept_and_updated(run) -> None:
+    def canvas(name: str, code: str) -> dict:
+        builder = ConversationBuilder(conversation_id="1a2b3c4d-0000-4000-8000-000000000001")
+        builder.user("write a tool")
+        document = json.dumps({"name": name, "type": "code/python", "content": code})
+        content = {"content_type": "code", "text": document}
+        builder.add("assistant", content, recipient="canmore.create_textdoc")
+        return builder.build()
+
+    run([canvas("Tool", "a = 1")])
+    for code in ("a = 1", "a = 2"):
+        report, out = run([canvas("tool", code)])
+        (saved,) = (out / "canvas").iterdir()
+        assert saved.name.startswith("tool")
+        assert saved.read_text(encoding="utf-8") == f"{code}\n"
+        assert report.kept_files == []
+
+
+def test_a_file_of_another_owner_is_not_taken_over(tmp_path: Path) -> None:
+    def project(number: int, name: str, text: str) -> Project:
+        return Project(f"{number}" * 8, name, docs=(ProjectDoc("spec.txt", text),))
+
+    out = tmp_path / "out"
+    _write_claude(out, [], [project(1, "Work", "the only copy")])
+    for name in ("work", "Work"):
+        _write_claude(out, [], [project(2, name, "another")])
+        texts = {p.read_text(encoding="utf-8").strip() for p in out.rglob("spec*.txt")}
+        assert "the only copy" in texts

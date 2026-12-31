@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from convoviz.chatgpt.citations import render_text
 from convoviz.diagnostics import Diagnostics
 from convoviz.model import CITE_CLOSE, CITE_OPEN, Source
@@ -245,3 +247,30 @@ def test_inline_link_markers_become_links() -> None:
     assert _render(text).text == (
         r"[the \[docs\]](https://ex.com/a%20b), https://ex.com/c and notes."
     )
+
+
+@pytest.mark.parametrize("character", ["\ue2f0", "\ue2f3", "\ue203"])
+def test_a_private_character_does_not_move_what_comes_after_it(character: str) -> None:
+    text = f"a{character}bcDEF!"
+    ref = {"type": "hidden", "start_idx": 4, "end_idx": 7}
+    assert _render(text, {"content_references": [ref]}).text == "abc!"
+
+
+def test_an_old_citation_mark_goes_from_the_text_but_not_from_code() -> None:
+    assert (
+        _render("It said so【12】, with `【12】` in it.").text == "It said so, with `【12】` in it."
+    )
+    assert _render("citeturn0search1 `citeturn0search1`").text == " `citeturn0search1`"
+
+
+def test_old_markers_stay_in_code_and_go_after_it() -> None:
+    code = "```\nx = '【1†source】'\n```"
+    text = f"{code}【2†source】\n\nThe `【3†source】` mark【4†source】 ends."
+    assert _render(text).text == f"{code}\n\nThe `【3†source】` mark ends."
+
+
+@pytest.mark.parametrize("after", ["【1†src】.", "【1†src】【2†src】 ", " 【1†src】;"])
+@pytest.mark.parametrize("before", ["", "> ", "> > ", "  "])
+def test_a_mark_after_code_never_keeps_the_code_open(before: str, after: str) -> None:
+    code = f"{before}```\n{before}x = 1\n{before}```"
+    assert _render(f"{code}{after}\n\nWords【4†source】.").text == f"{code}\n\nWords."
