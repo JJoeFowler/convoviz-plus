@@ -125,6 +125,13 @@ and Nexus, med confidence):
   often followed by a `<caption>`
   ([ai-chat-exporter](https://github.com/nikolaylosev/ai-chat-exporter/blob/main/docs/platforms-chatgpt.md),
   Dec 15). convoviz puts each one back after the paragraph that came before it.
+- Many interactive replies have no `fallbackMarkdown`: none of about 1,250 in an
+  export of Dec 16. Their markup is turned into Markdown (`chatgpt/layout.py`).
+  Components are written `<box gap={2}>`, `<Entity value="…"/>`,
+  `<WritingBlock variant="email">`; attribute values can hold `>` and nested braces.
+  Sources are `<Cite ref="turn0search3"/>` or `<Cite refs={["turn0search3"]}/>`, but the
+  entries in `search_result_groups` no longer have a `ref_id`, so the pages found are
+  listed after the reply instead.
 - `metadata.reasoning_title` names reasoning steps, and `finished_duration_sec`
   sits on `reasoning_recap`. Neither is used: the recap text already says
   "Thought for 12s".

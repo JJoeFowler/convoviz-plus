@@ -14,8 +14,9 @@ from typing import TYPE_CHECKING, Any
 
 import orjson
 
-from convoviz.chatgpt.citations import render_text
-from convoviz.chatgpt.drawings import add_missing_drawings, split_drawings
+from convoviz.chatgpt.citations import pages_found, render_text
+from convoviz.chatgpt.drawings import add_missing_drawings
+from convoviz.chatgpt.layout import split_layout
 from convoviz.chatgpt.textfix import Directive, clean_assistant_text, split_directives
 from convoviz.model import (
     Attachment,
@@ -30,6 +31,7 @@ from convoviz.model import (
     Node,
     NoticeBlock,
     OutputBlock,
+    PagesBlock,
     QuoteBlock,
     ReasoningBlock,
     Role,
@@ -237,8 +239,8 @@ def _parse_message(
         # inside the thinking panel, not as part of the answer.
         if meta.get("is_thinking_preamble_message") is not True:
             ctx.diagnostics.count("inferred_preambles")
-        note = _join_parts(content.get("parts")).strip()
-        blocks = [ReasoningBlock(note)] if note else []
+        content = _interactive_fallback(content, meta, ctx)
+        blocks = _progress_note(_parts(role, content.get("parts"), meta, node_id, ctx))
     elif ctype == "reasoning_recap":
         recap = _str(content.get("content"))
         blocks = [ReasoningBlock("", title=recap)] if recap else []
@@ -283,6 +285,13 @@ def _interactive_fallback(
     text = _ESCAPE_RE.sub(r"\1", fallback)
     # The Markdown version usually leaves the reply's drawings out.
     return {**content, "parts": [add_missing_drawings(_join_parts(content.get("parts")), text)]}
+
+
+def _progress_note(blocks: list[Block]) -> list[Block]:
+    """Put a note's text in the reasoning panel, and what a panel can't hold after it."""
+    text = "\n\n".join(strip_citations(b.text).strip() for b in blocks if isinstance(b, TextBlock))
+    note: list[Block] = [ReasoningBlock(text)] if text else []
+    return note + [b for b in blocks if not isinstance(b, TextBlock | PagesBlock)]
 
 
 def _content_blocks(
@@ -330,17 +339,19 @@ def _parts(
             # Citations first: content_references index into the raw text.
             block = render_text(text, meta, ctx.diagnostics)
             for piece in split_directives(block.text):
-                if isinstance(piece, Directive):
-                    content = clean_assistant_text(strip_citations(piece.body))
-                    blocks.append(DocumentBlock(piece.title, content, kind=piece.label))
-                    continue
-                for part in split_drawings(piece):
-                    if isinstance(part, DrawingBlock):
+                parts = [piece] if isinstance(piece, Directive) else split_layout(piece)
+                for part in parts:
+                    if isinstance(part, Directive):
+                        body = clean_assistant_text(strip_citations(part.body))
+                        blocks.append(DocumentBlock(part.title, body, kind=part.label))
+                    elif isinstance(part, DrawingBlock):
                         kind = "drawings" if part.svg is not None else "drawings_kept_as_source"
                         ctx.diagnostics.count(kind)
                         blocks.append(part)
                     elif part.strip():
                         blocks.append(TextBlock(clean_assistant_text(part), block.sources))
+            if pages := pages_found(text, meta):
+                blocks.append(PagesBlock(pages))
         else:
             blocks.append(TextBlock(text))
 

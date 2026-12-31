@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 import orjson
 
-from convoviz.markdown import link_url, split_fenced
+from convoviz.markdown import link_url, map_prose, split_fenced
 from convoviz.model import CITE_CLOSE, CITE_OPEN, Source, TextBlock
 
 if TYPE_CHECKING:
@@ -35,6 +35,7 @@ _MARKER_RE = re.compile(r"\ue200([A-Za-z_]+)((?:\ue202[^\ue200\ue201\ue202]*)*)\
 _PUA_RE = re.compile(r"[\ue200-\ue2ff]")
 _BARE_CITE_RE = re.compile(r"cite(?:turn\d+[a-z_]+\d+(?:L\d+-L\d+)?)+")
 _LEGACY_PLACEHOLDER_RE = re.compile(r"【\d+(?:†[^】]{0,80})?】")
+_CITE_TAG_RE = re.compile(r"<Cite\s+refs?=([^<>]*?)/>")
 _TOKEN_RE = re.compile(r"turn\d+[a-z_]+\d+")
 
 # content_references types whose span renders as nothing.
@@ -103,6 +104,16 @@ def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> Te
         products = _product_lookup(refs if isinstance(refs, list) else [])
         text = _MARKER_RE.sub(lambda m: _render_marker(m, lookup, products, sources), text)
 
+    if "<Cite" in text:
+        lookup = _search_result_lookup(meta)
+
+        def cite(match: re.Match[str]) -> str:
+            tokens = _TOKEN_RE.findall(match[1])
+            # An unresolved tag stays, and is dropped with the rest of the layout.
+            return sources.marker([lookup[t] for t in tokens if t in lookup]) or match[0]
+
+        text = map_prose(text, lambda segment: _CITE_TAG_RE.sub(cite, segment))
+
     text = _LEGACY_PLACEHOLDER_RE.sub("", text)
     text = _BARE_CITE_RE.sub("", text)
     text = _PUA_RE.sub("", text)
@@ -110,6 +121,29 @@ def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> Te
     if uncited := [f for f in footnote if not sources.known(f)]:
         text = text.rstrip() + "\n\nSources: " + sources.marker(uncited)
     return TextBlock(text, tuple(sources.items))
+
+
+def pages_found(text: str, meta: dict[str, Any]) -> tuple[Source, ...]:
+    """The pages of a reply whose ``<Cite>`` tags can't be matched to one of them.
+
+    The 2026 export lists the pages a reply's search found, but no longer says which one
+    a tag such as ``turn0search3`` means.
+    """
+    tags: list[str] = []
+    if "<Cite" in text:
+        map_prose(text, lambda prose: tags.extend(_CITE_TAG_RE.findall(prose)) or prose)
+    lookup = _search_result_lookup(meta) if tags else {}
+    if not any(token not in lookup for tag in tags for token in _TOKEN_RE.findall(tag)):
+        return ()
+    found: dict[str, Source] = {}
+    groups = meta.get("search_result_groups")
+    for group in groups if isinstance(groups, list) else ():
+        entries = group.get("entries") if isinstance(group, dict) else None
+        for entry in entries if isinstance(entries, list) else ():
+            source = _source(entry) if isinstance(entry, dict) else None
+            if source and source.url:
+                found.setdefault(source.url, source)
+    return tuple(found.values())
 
 
 # --------------------------------------------------------------------------- spans
@@ -197,7 +231,7 @@ def _content_reference_replacement(
     if kind == "client_defined_widget":
         data = ref["data"] if isinstance(ref.get("data"), dict) else {}
         if data.get("widget_type") == "charts_widget_v2":
-            return _chart_table(data.get("content"))
+            return chart_table(data.get("content"))
         widget = data.get("widget_type")
         if widget == "code_block":
             return None  # the text already holds the code's Markdown
@@ -245,7 +279,7 @@ def _sources_from_items(ref: dict[str, Any]) -> list[Source]:
     found = [s for s in found if s.url or s.title]
     if not found and isinstance(ref.get("safe_urls"), list):
         # Product references keep their links here only.
-        found = [Source(url, None) for u in ref["safe_urls"] if (url := _clean_url(_text(u)))]
+        found = [Source(url, None) for u in ref["safe_urls"] if (url := clean_url(_text(u)))]
     return found
 
 
@@ -270,14 +304,14 @@ def _image_links(ref: dict[str, Any]) -> str:
         if not isinstance(entry, dict):
             continue
         image = entry.get("image_result") if isinstance(entry.get("image_result"), dict) else entry
-        url = _clean_url(_text(image.get("url")) or _text(image.get("content_url")))
+        url = clean_url(_text(image.get("url")) or _text(image.get("content_url")))
         if url:
             title = _text(image.get("title")) or "Image"
             links.append(f"- [{_link_text(title)}](<{url}>)")
     return "\n\n" + "\n".join(links) + "\n\n" if links else ""
 
 
-def _chart_table(chart: Any) -> str:
+def chart_table(chart: Any) -> str:
     """A chart widget becomes its description and a table of its data."""
     if not isinstance(chart, dict):
         return ""
@@ -300,7 +334,8 @@ def _chart_table(chart: Any) -> str:
             return shown[column["dataKey"]]
         raw = rows[index].get(column["dataKey"])
         suffix = column.get("valueSuffix") if isinstance(column.get("valueSuffix"), str) else ""
-        return None if raw is None else f"{raw}{suffix}"
+        prefix = column.get("valuePrefix") if isinstance(column.get("valuePrefix"), str) else ""
+        return None if raw is None else f"{prefix}{raw}{suffix}"
 
     header = [x_key] + [_text(c.get("label")) or c["dataKey"] for c in columns]
     lines = [
@@ -327,13 +362,14 @@ def _source(item: dict[str, Any]) -> Source:
         return value.strip() or None if isinstance(value, str) else None
 
     return Source(
-        url=_clean_url(text("url")),
+        url=clean_url(text("url")),
         title=text("title"),
         attribution=text("attribution"),
     )
 
 
-def _clean_url(url: str | None) -> str | None:
+def clean_url(url: str | None) -> str | None:
+    """A web address without ChatGPT's tracking parameter, or None for anything else."""
     if not url or not url.startswith(("http://", "https://")):
         return None
     # Drop the tracking parameter ChatGPT appends to every cited link.
@@ -412,7 +448,7 @@ def _render_marker(
     if kind in ("url", "link") and payload:
         label = _link_text(payload[0])
         target = payload[-1].strip() if len(payload) > 1 else ""
-        url = _clean_url(target) or (lookup[target].url if target in lookup else None)
+        url = clean_url(target) or (lookup[target].url if target in lookup else None)
         return f"[{label}]({link_url(url)})" if url else label
     return ""  # navlist, image_group, genui, map...
 

@@ -138,6 +138,13 @@ class DrawingBlock:
 
 
 @dataclass(frozen=True, slots=True)
+class PagesBlock:
+    """Web pages found for a reply, when it isn't known which one says what."""
+
+    pages: tuple[Source, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class NoticeBlock:
     """A short status line (memory updated, tool error...)."""
 
@@ -154,6 +161,7 @@ Block = (
     | FileTextBlock
     | DocumentBlock
     | DrawingBlock
+    | PagesBlock
     | NoticeBlock
 )
 

@@ -22,6 +22,13 @@ versions follow [SemVer](https://semver.org).
   when opened, is kept as its source in a folded block. This adds a dependency,
   [genui-svg-render](https://github.com/JJoeFowler/genui-svg-render), which has none of
   its own.
+- Replies that ChatGPT wrote with layout components (`<box>`, `<text>`, `<table-row>`,
+  `<Entity value="…"/>`) and that have no Markdown version in the export are turned into
+  Markdown. Notes used to show the tags. Tables, titles, captions, lists, links, code
+  and charts keep their form; a map or a picture from the web is named where it was, and
+  a part that computes what it shows is kept as its source in a folded block.
+- When the export no longer says which web page a `<Cite>` tag means, the pages found
+  for the reply are listed after it in a folded block.
 
 ### Fixed
 

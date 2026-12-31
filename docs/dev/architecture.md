@@ -19,6 +19,7 @@ input paths ─► source.py ─► export.py ─► load.py ─┬─► chatgp
 | `chatgpt/files.py` | `AssetIndex`, which resolves `sediment://file_…` pointers to `.dat` members, original names and MIME types, and the library-file listing. |
 | `chatgpt/parse.py` | Raw conversation dict → `Conversation`. Every judgement about ChatGPT's message zoo lives here: what is hidden, what a tool call becomes, and how Canvas edits are replayed per branch. |
 | `chatgpt/citations.py` | Private-use citation markers and `content_references` → neutral `Source`s, with encoded markers in the text. |
+| `chatgpt/layout.py` | Layout components in replies (`<box>`, `<table-row>`, `<Entity>`) → Markdown. Reads them into a tree, outside code, and writes the tree out. |
 | `chatgpt/drawings.py` | Drawings in interactive replies → `DrawingBlock`s. Finds them in the markup, puts them back into the Markdown version, converts them with `genui-svg-render`, and saves as SVG only what can't run or load anything. |
 | `chatgpt/textfix.py` | ChatGPT-only prose cleanups (`:::writing{}` directives, `sandbox:` links). |
 | `claude/extras.py` | Projects (`projects/*.json`) and memory (`memories/*.json`) → `Project` and `Memory`, rendered as `projects/<name>.md` and `Claude memory.md`. Matched by path, including a ZIP's single top folder (`ExportSource.root_prefix`). |

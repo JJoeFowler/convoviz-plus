@@ -42,6 +42,7 @@ from convoviz.model import (
     Message,
     NoticeBlock,
     OutputBlock,
+    PagesBlock,
     QuoteBlock,
     ReasoningBlock,
     Source,
@@ -361,6 +362,12 @@ class _Renderer:
                 return self.document(block)
             case DrawingBlock():
                 return self.drawing(block)
+            case PagesBlock():
+                links = [
+                    f"- [{escape_inline(page.title or page.url or '')}]({link_url(page.url or '')})"
+                    for page in block.pages
+                ]
+                return _details(f"Web pages found for this reply ({len(links)})", "\n".join(links))
             case NoticeBlock():
                 return f"*{escape_inline(block.text)}*"
         return ""
