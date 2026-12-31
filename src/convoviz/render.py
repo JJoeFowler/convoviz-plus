@@ -11,7 +11,7 @@ import hashlib
 import html
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import quote
@@ -24,6 +24,7 @@ from convoviz.markdown import (
     close_fences,
     currency_escaped,
     escape_inline,
+    escape_words,
     fence_for,
     html_escaped,
     link_url,
@@ -251,8 +252,14 @@ def _merge_reasoning(messages: list[Message]) -> list[tuple[Message, Block]]:
                 and isinstance(previous, ReasoningBlock)
                 and not previous.title  # a recap closes the panel
             ):
-                text = "\n\n".join(t for t in (previous.text, block.text) if t)
-                pairs[-1] = (pairs[-1][0], ReasoningBlock(text, block.title or previous.title))
+                before = f"{previous.text}\n\n" if previous.text and block.text else previous.text
+                pictures = previous.pictures + tuple(
+                    replace(group, start=group.start + len(before)) for group in block.pictures
+                )
+                joined = ReasoningBlock(
+                    before + block.text, block.title or previous.title, pictures
+                )
+                pairs[-1] = (pairs[-1][0], joined)
                 continue
             pairs.append((message, block))
     return pairs
@@ -344,7 +351,7 @@ class _Renderer:
                 title = block.title or "Reasoning"
                 if not block.text.strip():
                     return f"*{escape_inline(title)}*"
-                return _details(title, self.prose(block.text))
+                return _details(title, self.prose(self.with_pictures(block)))
             case CodeBlock():
                 if not self.options.tool_calls or not block.code.strip():
                     return ""
@@ -383,42 +390,32 @@ class _Renderer:
         if message.role == "user":
             text = map_prose(text, html_escaped, currency_escaped, _demoted)
             return close_fences(text).strip()
-        text = self.prose(self.with_pictures(block) if self.pictures else text)
+        text = self.prose(self.with_pictures(block))
         if block.sources:
             text = _CITE_RE.sub(lambda m: self.cite(m.group(1), block.sources), text)
         return text
 
-    def with_pictures(self, block: TextBlock) -> str:
+    def with_pictures(self, block: TextBlock | ReasoningBlock) -> str:
         """The text with the saved web pictures in place of what it says about them."""
-        text = block.text
-        after: dict[str, int] = {}
-        taken: list[tuple[int, int]] = []
-        spans: list[tuple[int, int, str]] = []
-        # The longest first: a shorter list may have the same start as a longer one.
-        for group in sorted(block.pictures, key=lambda g: -len(g.text)):
-            start = text.find(group.text, after.get(group.text, 0))
-            while covering := [e for s, e in taken if s <= start < e]:
-                start = text.find(group.text, max(covering))
-            if start < 0:
-                continue
-            after[group.text] = end = start + len(group.text)
-            taken.append((start, end))
-            saved = [p for p in group.pictures if p.key in self.pictures]
-            if not saved:
+        out: list[str] = []
+        position = 0
+        for group in block.pictures:
+            if not any(p.key in self.pictures for p in group.pictures):
                 continue
             shown: list[str] = []
-            for picture in saved:
-                title = escape_inline(picture.title or "Picture")
+            for picture in group.pictures:
+                if picture.key not in self.pictures:
+                    continue
+                title = escape_words(picture.title or "Picture")
                 files = self.pictures[picture.key]
                 shown += [f"![{title}]({_link_target(file)})" for file in files]
                 if picture.link:
                     shown.append(f"*{picture.link}*")
             if rest := [p for p in group.pictures if p.key not in self.pictures]:
                 shown.append("\n".join(f"- {p.link}" for p in rest))
-            spans.append((start, end, "\n\n".join(shown)))
-        for start, end, shown_text in sorted(spans, reverse=True):
-            text = text[:start] + shown_text + text[end:]
-        return text
+            out += [block.text[position : group.start], "\n\n".join(shown)]
+            position = group.end
+        return "".join(out) + block.text[position:]
 
     def prose(self, text: str) -> str:
         """Assistant-style Markdown: math delimiters, currency, headings, fences."""

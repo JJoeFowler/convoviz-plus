@@ -61,10 +61,16 @@ class WebPicture:
 
 @dataclass(frozen=True, slots=True)
 class PictureGroup:
-    """Pictures shown together, and what a ``TextBlock`` says where they were."""
+    """Pictures shown together, and what the text of a block says where they were."""
 
     text: str
     pictures: tuple[WebPicture, ...]
+    start: int = 0  # where ``text`` is in the block's text
+
+    @property
+    def end(self) -> int:
+        """Just past ``text`` in the block's text."""
+        return self.start + len(self.text)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +88,7 @@ class ReasoningBlock:
 
     text: str
     title: str | None = None
+    pictures: tuple[PictureGroup, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

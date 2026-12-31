@@ -97,7 +97,8 @@ and Nexus, med confidence):
   same order. convoviz links the pages. With `--web-pictures` it downloads the copies on
   `images.openai.com` (`pictures.py`), and never contacts another host.
 - `<AsyncImage query="…"/>` or `ref="turn0image1"` in replies with layout components has no
-  address anywhere in the export. `--saved-chats` finds the picture by the words around it.
+  address anywhere in the export. `--saved-chats` finds the reply with all the
+  same words in a saved chat, and takes the picture at the same place in it.
 - `products{"selections": [["turn0product1", "Name"], …]}` markers mark a
   shopping carousel. The reference's `products[]` has `cite`, `title`, `price`,
   `featured_tag` and `merchants`, and the two match on the `productN` suffix.

@@ -13,6 +13,7 @@ from convoviz.chatgpt.layout import split_layout
 from convoviz.chatgpt.parse import parse_conversation
 from convoviz.diagnostics import Diagnostics
 from convoviz.model import DocumentBlock, DrawingBlock, PagesBlock, ReasoningBlock, TextBlock
+from convoviz.render import RenderOptions, render_conversation
 from convoviz.tree import linearize
 
 
@@ -29,6 +30,17 @@ def _blocks(markup: str, metadata: dict | None = None) -> list:
     conversation = parse_conversation(builder.build(), Diagnostics())
     assert conversation is not None
     return linearize(conversation, include_forks=False).messages()[1].blocks
+
+
+def _note(markup: str, metadata: dict | None = None) -> str:
+    """What the reader of the note gets for a reply."""
+    builder = ConversationBuilder()
+    builder.user("hello")
+    builder.assistant(markup, metadata=metadata or {})
+    conversation = parse_conversation(builder.build(), Diagnostics())
+    assert conversation is not None
+    text = render_conversation(conversation, RenderOptions(), lambda _: None).text
+    return text.split("ChatGPT", 1)[1].split("\n\n", 1)[1].strip()
 
 
 @pytest.mark.parametrize(
@@ -134,7 +146,7 @@ def _blocks(markup: str, metadata: dict | None = None) -> list:
         pytest.param('<Entity value={"Rock \\"n\\" Roll"}/>', 'Rock "n" Roll', id="escaped-quotes"),
         pytest.param(
             '<math block={false} value={"x^2"}/> is <Link url="mailto:a@example.com"/>',
-            "$x^2$ is [mailto:a@example.com](mailto:a@example.com)",
+            "\\(x^2\\) is [mailto:a@example.com](mailto:a@example.com)",
             id="inline-math-and-mail",
         ),
         pytest.param(
@@ -434,6 +446,9 @@ _PIECES = st.sampled_from(
         ">",
         "<CodeBlock>",
         "</CodeBlock>",
+        "<escape>",
+        "</escape>",
+        "\n\n    ",
         "word",
         "  ",
         "|",
@@ -447,3 +462,118 @@ _PIECES = st.sampled_from(
 @given(st.lists(_PIECES, max_size=40).map("".join))
 def test_no_markup_raises(markup: str) -> None:
     split_layout(markup)
+
+
+# ------------------------------------------------------------------- literal text
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'a\n:::writing{variant="email"}\nHi\n:::\nb',
+        'x = """a\n\n\n\nb"""',
+        '<Cite ref="turn0search1"/>',
+        "<box><Entity value='A'/></box>",
+    ],
+    ids=["draft", "blank lines", "source", "components"],
+)
+def test_nothing_in_a_code_block_component_is_changed(code: str) -> None:
+    metadata = _groups({"turn_index": 0, "ref_type": "search", "ref_index": 1})
+    assert _note(f"<CodeBlock>\n{code}\n</CodeBlock>", metadata) == f"```\n{code}\n```"
+
+
+def test_indented_code_is_not_read_as_components() -> None:
+    code = '    <Entity value="Alice"/>'
+    assert _note(f'Write:\n\n{code}\n\nDone <Entity value="B"/>.') == f"Write:\n\n{code}\n\nDone B."
+
+
+@pytest.mark.parametrize(
+    ("markup", "metadata"),
+    [
+        ('Type <escape><Entity value="Alice"/></escape> now.', {}),
+        (
+            "x",
+            {
+                "model_dil_v2": {
+                    "fallbackMarkdown": 'Type <escape><</escape>Entity value="Alice"/> now.'
+                }
+            },
+        ),
+    ],
+    ids=["reply", "markdown version"],
+)
+def test_escaped_text_is_shown_and_not_read(markup: str, metadata: dict) -> None:
+    assert _note(markup, metadata) == 'Type &lt;Entity value="Alice"/> now.'
+
+
+def test_a_code_block_between_escape_tags_stays_one() -> None:
+    code = "```markdown\n# Head\n    <box>\n```"
+    assert _note(f"See:\n\n<escape>{code}</escape>\n\nEnd.") == f"See:\n\n{code}\n\nEnd."
+
+
+def test_a_reply_cannot_forge_the_marks_of_what_is_set_aside() -> None:
+    text = "a\ue2f00\ue2f1b \ue2f00\ue2f2 <text>c</text> `d`"
+    assert not any("\ue2f0" <= char <= "\ue2ff" for char in _note(text))
+
+
+# -------------------------------------------------------------------- lost words
+
+
+def test_a_cell_across_two_columns_does_not_move_the_next() -> None:
+    markup = (
+        "<table><table-row><table-cell>Product</table-cell><table-cell>Cost</table-cell>"
+        "<table-cell>Quantity</table-cell></table-row><table-row>"
+        "<table-cell colSpan={2}>Total items</table-cell><table-cell>8</table-cell>"
+        "</table-row></table>"
+    )
+    assert _note(markup).splitlines()[-2:] == [
+        "| Product | Cost | Quantity |",
+        "| Total items |  | 8 |",
+    ]
+
+
+def test_a_cell_across_two_rows_keeps_its_column() -> None:
+    markup = (
+        "<table><table-row><table-cell rowSpan={2}>Rice</table-cell><table-cell>1</table-cell>"
+        "</table-row><table-row><table-cell>2</table-cell></table-row></table>"
+    )
+    assert _note(markup).splitlines()[-2:] == ["| Rice | 1 |", "|  | 2 |"]
+
+
+def test_a_pie_chart_keeps_its_names() -> None:
+    markup = (
+        '<Chart content={{"chartType":"pie","nameKey":"name","valueKey":"value",'
+        '"series":[{"dataKey":"value"}],'
+        '"data":[{"name":"Rent","value":1000},{"name":"Food","value":250}]}}/>'
+    )
+    note = _note(markup)
+    assert "| Rent | 1000 |" in note
+    assert "| Food | 250 |" in note
+
+
+def test_math_after_a_price_is_still_math() -> None:
+    note = _note('It costs $5 and <math value="2+2=4"/> ok')
+    assert note == "It costs \\$5 and $2+2=4$ ok"
+
+
+@pytest.mark.parametrize("space", ["", " ", "\n  "])
+def test_a_greater_than_sign_in_single_quotes(space: str) -> None:
+    assert _markdown(f"<Entity value{space}={space}'A > B'/> z") == "A > B z"
+
+
+def test_a_note_in_the_reasoning_panel_keeps_its_drawing_and_pages() -> None:
+    metadata = {**_groups(None), "is_thinking_preamble_message": True}
+    drawing = '<svg viewBox="0 0 9 9"><g/></svg>'
+    blocks = _blocks(f'First.\n\n{drawing}\n\nThen.<Cite ref="turn9search9"/>', metadata)
+    assert [type(block) for block in blocks] == [
+        ReasoningBlock,
+        DrawingBlock,
+        ReasoningBlock,
+        PagesBlock,
+    ]
+
+
+def test_many_code_spans_are_read_quickly() -> None:
+    start = time.perf_counter()
+    split_layout("<text>a</text> " + "`x` " * 100_000)
+    assert time.perf_counter() - start < 2

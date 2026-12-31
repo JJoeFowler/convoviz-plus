@@ -59,7 +59,7 @@ import orjson
 from convoviz.assets import AssetStore
 from convoviz.fsnames import safe_stem
 from convoviz.markdown import escape_inline
-from convoviz.pictures import PICTURES_DIR, WebPictures
+from convoviz.pictures import PICTURES_DIR, WebPictures, picture_identity
 from convoviz.render import (
     ARTIFACTS_DIR,
     CANVAS_DIR,
@@ -221,6 +221,13 @@ class WriteReport:
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _same_content(one: Path, other: Path) -> bool:
+    try:
+        return one.read_bytes() == other.read_bytes()
+    except OSError:
+        return False
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -399,6 +406,12 @@ class Writer:
             self.report.deleted_skipped += 1
             return
 
+        # A note the user edited stays where it is, so what belongs beside it goes there too.
+        edited = previous is not None and not previous.deleted and self._edited(previous)
+        if previous is not None and edited and not self.force:
+            rel = previous.path
+            target = self.output / rel
+
         missing_before = self.diagnostics.counters["missing_web_pictures"]
         owner = f"conversation:{conversation.id}"
         pictures = self._write_pictures(conversation, rel, owner)
@@ -417,12 +430,9 @@ class Writer:
             if drawing.svg is not None:
                 beside = (PurePosixPath(rel).parent / path).as_posix()
                 self._write_managed(beside, (drawing.svg + "\n").encode(), owner)
-        self._owners_done.add(owner)
         data = note.text.encode()
         digest = _sha(data)
-        if previous is not None and not previous.deleted:
-            edited = self._edited(previous)
-        else:
+        if previous is None or previous.deleted:
             # An adopted note has no history: any difference may be the user's.
             edited = adopted and _sha(target.read_bytes()) != digest
         canonical = note_path(conversation, self.layout, self.options, self.name_separator)
@@ -436,11 +446,11 @@ class Writer:
             pinned=(previous is not None and previous.pinned) or (adopted and rel != canonical),
         )
         if edited and not self.force:
-            kept_at = previous.path if previous is not None and not previous.deleted else rel
+            # Its files from earlier runs stay as well: the note may still show them.
             if previous is not None and previous.sha256 == digest:
                 self.report.edited_current += 1
             else:
-                self.report.kept_edits.append(kept_at)
+                self.report.kept_edits.append(rel)
             if previous is None:
                 self.state.entries[conversation.id] = entry  # adopt it, edits and all
             return
@@ -470,6 +480,9 @@ class Writer:
             else:
                 self.report.updated += 1
         self.state.entries[conversation.id] = entry
+        # Only now does no note need the files that an earlier run made for it. Had the
+        # note not been written, the old one would still be there, and show them.
+        self._owners_done.add(owner)
 
     def _edited(self, entry: Entry) -> bool:
         path = self.output / entry.path
@@ -505,33 +518,42 @@ class Writer:
     ) -> dict[str, list[str]]:
         """Save a note's web pictures beside it; returns their paths from the note.
 
-        A picture may be impossible to get again, so one that is there is never replaced,
-        and an earlier copy in another folder stays until the new one is written.
+        A picture may be impossible to get again, so one that is there is never replaced.
         """
         folder = PurePosixPath(note).parent
         earlier = [
-            PurePosixPath(rel)
+            PurePosixPath(rel).parent.parent
             for rel, its_owner in self.state.owners.items()
             if its_owner == owner and PurePosixPath(rel).parent.name == PICTURES_DIR
         ]
-        places = [self.output / folder, *{self.output / p.parent.parent for p in earlier}]
+        places = [self.output / folder, *dict.fromkeys(self.output / p for p in earlier)]
         written: dict[str, list[str]] = {}
-        for key, files in self.pictures.files(conversation, places).items():
-            for path, data in files:
-                rel = (folder / path).as_posix()
-                target = self.output / rel
-                try:
-                    if not target.exists():
-                        _atomic_write(target, data)
-                        self.state.files[rel] = _sha(data)
-                except OSError as exc:
-                    self.diagnostics.warn(f"could not save the web picture {rel}: {exc}")
-                    self._produced |= {p.as_posix() for p in earlier if p.name == target.name}
-                    continue
-                self._produced.add(rel)
-                self.state.owners[rel] = owner
-                written.setdefault(key, []).append(path)
+        for key, path, source in self.pictures.files(conversation, places):
+            rel = (folder / path).as_posix()
+            try:
+                data = source.read_bytes() if isinstance(source, Path) else source
+                rel = self._write_picture(rel, data)
+            except OSError as exc:
+                self.diagnostics.warn(f"could not save the web picture {rel}: {exc}")
+                continue
+            self._produced.add(rel)
+            self.state.owners[rel] = owner
+            written.setdefault(key, []).append(PurePosixPath(rel).relative_to(folder).as_posix())
         return written
+
+    def _write_picture(self, rel: str, data: bytes) -> str:
+        """Save a picture as ``rel``, or under the next free name if another file has that."""
+        path = PurePosixPath(rel)
+        for number in itertools.count(1):
+            name = path if number == 1 else path.with_stem(f"{path.stem} ({number})")
+            target = self.output / name
+            if not target.exists():
+                _atomic_write(target, data)
+                self.state.files[name.as_posix()] = _sha(data)
+                break
+            if target.is_file() and target.read_bytes() == data:
+                break
+        return name.as_posix()
 
     def _write_account_pages(self, export: LoadedExport) -> list[tuple[str, str]]:
         """Custom instructions, projects and memory; returns (label, path) for the index."""
@@ -560,12 +582,21 @@ class Writer:
 
         Only owners handled in this run are considered, so a conversation missing
         from a partial export keeps its files. A file the user changed is kept
-        (and forgotten); folders left empty are removed.
+        (and forgotten); folders left empty are removed. A web picture is removed only when
+        the same one was saved elsewhere: there may be no other copy in the world.
         """
+        copies: dict[tuple[str, str | None], list[str]] = defaultdict(list)
+        for rel in self._produced:
+            if (path := PurePosixPath(rel)).parent.name == PICTURES_DIR:
+                copies[self.state.owners.get(rel, ""), picture_identity(path)].append(rel)
         for rel, owner in list(self.state.owners.items()):
             if owner not in self._owners_done or rel in self._produced:
                 continue
             path = self.output / rel
+            if path.parent.name == PICTURES_DIR and path.exists():
+                same = copies[owner, picture_identity(path)]
+                if not any(_same_content(path, self.output / other) for other in same):
+                    continue
             recorded = self.state.files.pop(rel, None)
             del self.state.owners[rel]
             try:

@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import functools
 import io
+import itertools
 import os
 import re
+import socket
+import threading
+import time
 import urllib.error
 import urllib.request
 from datetime import UTC
-from http.client import HTTPMessage, IncompleteRead, InvalidURL
+from http.client import HTTPMessage, HTTPResponse, IncompleteRead, InvalidURL
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import unquote
 
 import pytest
 from factory import ConversationBuilder, write_export
@@ -19,13 +24,19 @@ from convoviz.chatgpt.citations import render_text
 from convoviz.config import ConfigError, load_config
 from convoviz.diagnostics import Diagnostics
 from convoviz.load import load_export
-from convoviz.pictures import WebPictures, _SameHost, download, is_picture_address
+from convoviz.pictures import (
+    WebPictures,
+    _received,
+    _SameHost,
+    download,
+    is_picture_address,
+)
 from convoviz.render import RenderOptions
 from convoviz.source import ExportSource
 from convoviz.writer import Writer
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 20
 JPG = b"\xff\xd8\xff" + b"\0" * 20
@@ -73,7 +84,7 @@ def _saved_chat(folder: Path, pictures: str) -> Path:
     (chat / "files" / "web-image-02.png").write_bytes(PNG)
     (chat / "Dogs.md").write_text(
         f'---\nconversation_id: "{CHAT}"\n---\n\n# Dogs\n\n## User · 2026-12-15 12:24\n\ndogs\n\n'
-        "## ChatGPT · 2026-12-15 12:24\n\nA first dog, small and very lively, with a **coat** "
+        "## ChatGPT · 2026-12-15 12:24\n\n### Dogs\n\nA first dog, small and very lively, with a **coat** "
         f"that needs a lot of brushing.\n\n{pictures}\n",
         encoding="utf-8",
     )
@@ -181,7 +192,7 @@ def test_it_stops_trying_without_a_connection(tmp_path: Path) -> None:
     source = ExportSource.open(write_export(tmp_path / "e.zip", [_older().build()]), tmp_path)
     (conversation,) = load_export([source], Diagnostics()).conversations
     for _ in range(10):
-        assert pictures.files(conversation, [tmp_path]) == {}
+        assert list(pictures.files(conversation, [tmp_path])) == []
     assert len(calls) == 6
     assert len(diagnostics.warnings) == 1
 
@@ -318,6 +329,171 @@ def test_a_list_inside_a_longer_one_is_not_confused_with_it(tmp_path: Path) -> N
     )
 
 
+def _one(title: str, *, picture: bool = True) -> ConversationBuilder:
+    builder = ConversationBuilder(conversation_id=CHAT)
+    builder.user("show me")
+    images = [_picture(title, "https://a.example/red", f"{HOST}red")]
+    refs = [{"type": "image_group", "images": images}] if picture else []
+    builder.assistant(f"Before.\n\n{MARK}\n\nAfter.", metadata={"content_references": refs})
+    return builder
+
+
+def test_a_picture_that_the_export_no_longer_has_is_kept(tmp_path: Path) -> None:
+    out, _ = _run(tmp_path, _one("Red"), online=True, fetch=_answers(BOTH))
+    (red,) = _saved(out)
+    _run(tmp_path, _one("Red", picture=False), fetch=_never)
+    assert red.read_bytes() == PNG
+
+    # When a later export has it again, it is there.
+    _run(tmp_path, _one("Red"), fetch=_never)
+    (note,) = (out / "conversations").rglob("*.md")
+    assert "![Red](web-pictures/" in note.read_text(encoding="utf-8")
+
+
+def test_a_picture_with_a_new_title_is_not_lost(tmp_path: Path) -> None:
+    out, _ = _run(tmp_path, _one("Red"), online=True, fetch=_answers(BOTH))
+    _run(tmp_path, _one("Crimson"), fetch=_never)
+    (picture,) = _saved(out)
+    assert picture.name.startswith("Crimson (")
+    assert picture.read_bytes() == PNG
+    (note,) = (out / "conversations").rglob("*.md")
+    assert "![Crimson](web-pictures/Crimson" in note.read_text(encoding="utf-8")
+
+
+def test_a_damaged_file_does_not_hide_a_good_copy(tmp_path: Path) -> None:
+    out, _ = _run(tmp_path, _one("Red"), online=True, fetch=_answers(BOTH))
+    (good,) = _saved(out)
+    damaged = out / "conversations" / "2026" / "01" / "web-pictures" / good.name
+    damaged.parent.mkdir(parents=True)
+    damaged.write_bytes(b"damaged")
+    _run(tmp_path, _one("Red"), layout="month", fetch=_never)
+    assert damaged.read_bytes() == b"damaged"
+    assert PNG in [path.read_bytes() for path in _saved(out)]
+    (note,) = (out / "conversations").rglob("*.md")
+    (name,) = re.findall(r"!\[Red\]\(([^)]*)\)", note.read_text(encoding="utf-8"))
+    assert (note.parent / unquote(name)).read_bytes() == PNG
+
+
+def test_an_edited_note_keeps_its_pictures(tmp_path: Path) -> None:
+    out, _ = _run(tmp_path, _one("Red"), online=True, fetch=_answers(BOTH))
+    (note,) = (out / "conversations").rglob("*.md")
+    note.write_text(note.read_text(encoding="utf-8") + "mine\n", encoding="utf-8")
+    pictures = _saved(out)
+    _run(tmp_path, _one("Red"), layout="month", fetch=_never)
+    assert note.exists()
+    assert _saved(out) == pictures
+
+
+# ------------------------------------------------------------ where a picture goes
+
+
+def test_a_list_like_the_pictures_in_code_is_left_alone(tmp_path: Path) -> None:
+    code = "```markdown\n- [Red](<https://a.example/red>)\n```"
+    ref = {
+        "type": "image_group",
+        "images": [_picture("Red", "https://a.example/red", f"{HOST}red")],
+    }
+    builder = ConversationBuilder(conversation_id=CHAT)
+    builder.user("x")
+    builder.assistant(
+        f"{code}\n\nThe picture:\n\n{MARK}\n\nEnd.", metadata={"content_references": [ref]}
+    )
+    text = _write(tmp_path, builder, online=True, fetch=_answers(BOTH))[0]
+    assert code in text
+    assert text.index(code) < text.index("The picture:") < text.index("![Red](web-pictures/")
+
+
+def test_lists_that_look_the_same_keep_their_own_pictures(tmp_path: Path) -> None:
+    marks = ["\ue200image_group\ue202{1}\ue201", "\ue200image_group\ue202{2}\ue201"]
+    text = f"One.\n\n{marks[0]}\n\nTwo.\n\n{marks[1]}\n\nEnd."
+    refs = [
+        {
+            "type": "image_group",
+            "images": [_picture("Lake", "https://a.example/lake", f"{HOST}{name}")],
+            "start_idx": text.index(mark),
+            "end_idx": text.index(mark) + len(mark),
+            "matched_text": mark,
+        }
+        for name, mark in zip(("first", "second"), marks, strict=True)
+    ]
+    builder = ConversationBuilder(conversation_id=CHAT)
+    builder.user("x")
+    builder.assistant(text, metadata={"content_references": refs[::-1]})  # not in their order
+    fetch = _answers({f"{HOST}first": PNG + b"1", f"{HOST}second": PNG + b"2"})
+    out, _ = _run(tmp_path, builder, online=True, fetch=fetch)
+    (note,) = (out / "conversations").rglob("*.md")
+    shown = re.findall(r"!\[Lake\]\(([^)]*)\)", note.read_text(encoding="utf-8"))
+    assert [(note.parent / unquote(name)).read_bytes()[-1:] for name in shown] == [b"1", b"2"]
+
+
+# ------------------------------------------------------------ how a picture comes in
+
+
+def _received_from(parts: Iterable[bytes], seconds: float) -> bytes:
+    """What is read of an answer that comes in as ``parts``, in at most ``seconds``."""
+    here, there = socket.socketpair()
+
+    def send() -> None:
+        with there:
+            for part in parts:
+                try:
+                    there.sendall(part)
+                except OSError:  # nobody reads any more
+                    return
+                time.sleep(0.01)
+
+    sender = threading.Thread(target=send)
+    with here:
+        sender.start()
+        response = HTTPResponse(here)
+        response.begin()
+        with response:
+            try:
+                return _received(response, time.monotonic() + seconds)
+            finally:
+                here.close()
+                response.close()
+                sender.join()
+
+
+_HEAD = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+
+
+def test_a_whole_picture_is_received() -> None:
+    assert _received_from([_HEAD % 6, b"abc", b"def"], 10) == b"abcdef"
+    assert _received_from([b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", b"abc"], 10) == b"abc"
+
+
+def test_a_picture_that_comes_in_too_slowly_is_given_up() -> None:
+    start = time.monotonic()
+    with pytest.raises(TimeoutError):
+        _received_from(itertools.chain([_HEAD % 100_000], itertools.repeat(b"x", 2_000)), 0.2)
+    assert time.monotonic() - start < 10
+
+
+def test_half_a_picture_is_refused() -> None:
+    with pytest.raises(OSError, match="cut off"):
+        _received_from([_HEAD % 6, b"abc"], 10)
+
+
+def test_pictures_are_not_all_in_memory_at_once(tmp_path: Path) -> None:
+    images = [_picture(f"P{n}", f"https://a.example/{n}", f"{HOST}{n}") for n in range(30)]
+    builder = ConversationBuilder(conversation_id=CHAT)
+    builder.user("x")
+    refs = [{"type": "image_group", "images": images}]
+    builder.assistant(MARK, metadata={"content_references": refs})
+    ahead: list[int] = []
+    fetched = itertools.count(1)
+
+    def fetch(_: str) -> bytes:
+        ahead.append(next(fetched) - len(_saved(tmp_path / "out")))
+        return PNG
+
+    out, _ = _run(tmp_path, builder, online=True, fetch=fetch)
+    assert len(_saved(out)) == 30
+    assert max(ahead) <= 7
+
+
 # ------------------------------------------------------------ which picture is which
 
 TERRIERS = "The first paragraph is about small terriers and it is long enough."
@@ -445,6 +621,31 @@ def test_a_picture_the_exporter_put_after_the_words(tmp_path: Path) -> None:
     )
     saved = f"{TERRIERS}\n\nMore.\n\n{MASTIFFS} End.\n\n{_image(1)}"
     assert _shown(tmp_path / "two", two, saved) == {}
+
+
+def test_the_same_ending_does_not_make_it_the_same_reply(tmp_path: Path) -> None:
+    ending = "Here is a photograph showing how the animal looks in its normal environment."
+    ours = f'Malamutes pull heavy loads.\n\n{ending}\n\n<AsyncImage query="malamute"/>'
+    saved = f"Huskies run long distances.\n\n{ending}\n\n{_image(1)}"
+    assert _shown(tmp_path, _dogs(ours), saved) == {}
+
+
+def test_replies_that_differ_only_in_a_link_are_not_the_same(tmp_path: Path) -> None:
+    words = "They sell good food for dogs of every size, and they deliver it the same week."
+    ours = (
+        f'Buy it at <Link url="https://b.example" title="Bowl and Bone"/>. {words}\n\n'
+        '<AsyncImage query="shop"/>'
+    )
+    saved = f"Buy it at [Paw Pantry](https://p.example). {words}\n\n{_image(1)}"
+    assert _shown(tmp_path / "other", _dogs(ours), saved) == {}
+    saved = saved.replace("Paw Pantry", "Bowl and Bone")
+    assert _shown(tmp_path / "same", _dogs(ours), saved) == {"shop": "1"}
+
+
+def test_a_picture_in_the_code_of_a_saved_chat_is_not_one(tmp_path: Path) -> None:
+    code = f"```\n{_image(1)}\n```"
+    ours = f'{TERRIERS}\n\n<AsyncImage query="A"/>\n\n{code}\n\n{MASTIFFS}'
+    assert _shown(tmp_path, _dogs(ours), f"{TERRIERS}\n\n{code}\n\n{MASTIFFS}") == {}
 
 
 # ------------------------------------------------------------------------ options

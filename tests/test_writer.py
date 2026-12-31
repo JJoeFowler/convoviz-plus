@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 from factory import BASE_TIME, PNG_1PX, ClaudeBuilder, ConversationBuilder, tool_use, write_export
 
+from convoviz import writer as writer_module
 from convoviz.assets import sniff_extension
 from convoviz.chatgpt.files import AssetIndex
 from convoviz.claude import parse_conversation as parse_claude
@@ -562,3 +563,77 @@ def test_outdated_files_are_kept_when_edited_or_not_in_this_export(tmp_path: Pat
     report = _write_claude(out, [_artifact_chat("New title")])
     assert old.read_text() == "mine\n"
     assert report.removed_files == 0
+
+
+_DRAWING = '<svg viewBox="0 0 9 9"><rect width="{}" height="9"/></svg>'
+
+
+def _drawn(width: int | None) -> dict:
+    b = ConversationBuilder(title="Drawn", conversation_id="1a2b3c4d-0000-4000-8000-000000000001")
+    b.user("draw")
+    drawing = "" if width is None else _DRAWING.format(width)
+    b.assistant(f"Here:\n\n{drawing}\n\nDone.")
+    return b.build()
+
+
+def _drawings(out: Path) -> list[Path]:
+    return sorted(out.rglob("drawings/*.svg"))
+
+
+def test_an_edited_note_keeps_its_drawings(run) -> None:
+    _, out = run([_drawn(1)])
+    (note,) = (out / "conversations").rglob("*.md")
+    (drawing,) = _drawings(out)
+    note.write_text(note.read_text(encoding="utf-8") + "mine\n", encoding="utf-8")
+
+    # In another layout the note would be elsewhere, but it stays, and so must its drawing.
+    run([_drawn(1)], layout="month")
+    assert note.exists()
+    assert _drawings(out) == [drawing]
+
+    # The note still shows the first drawing when the reply has another.
+    run([_drawn(2)], layout="month")
+    assert drawing in _drawings(out)
+    assert {path.parent for path in _drawings(out)} == {drawing.parent}
+
+
+@pytest.mark.parametrize("later", [2, None], ids=["changed", "removed"])
+def test_an_edited_note_keeps_a_drawing_that_a_later_export_lacks(run, later: int | None) -> None:
+    _, out = run([_drawn(1)])
+    (note,) = (out / "conversations").rglob("*.md")
+    (drawing,) = _drawings(out)
+    source = drawing.read_bytes()
+    edited = note.read_text(encoding="utf-8") + "mine\n"
+    note.write_text(edited, encoding="utf-8")
+
+    report, _ = run([_drawn(later)])
+    assert report.kept_edits == [note.relative_to(out).as_posix()]
+    assert note.read_text(encoding="utf-8") == edited
+    assert drawing.read_bytes() == source  # the edited note still shows it
+
+    # Once the note is replaced, nothing shows the old drawing any more.
+    run([_drawn(later)], force=True)
+    assert not drawing.exists()
+
+
+def test_a_note_that_cannot_be_written_keeps_its_drawings(run, monkeypatch) -> None:
+    _, out = run([_drawn(1)])
+    (note,) = (out / "conversations").rglob("*.md")
+    (drawing,) = _drawings(out)
+    write = writer_module._atomic_write
+
+    def locked(path: Path, data: bytes) -> None:
+        if path.suffix == ".md" and "conversations" in path.parts:
+            raise PermissionError("locked")
+        write(path, data)
+
+    monkeypatch.setattr(writer_module, "_atomic_write", locked)
+    run([_drawn(1)], layout="month")
+    assert note.exists()
+    assert drawing.exists()
+
+    monkeypatch.undo()
+    run([_drawn(1)], layout="month")
+    assert not note.exists()
+    assert not drawing.exists()  # both were moved
+    assert len(_drawings(out)) == 1

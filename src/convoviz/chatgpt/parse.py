@@ -14,9 +14,16 @@ from typing import TYPE_CHECKING, Any
 
 import orjson
 
-from convoviz.chatgpt.citations import pages_found, render_text
+from convoviz.chatgpt.citations import pages_found, resolve_citations
 from convoviz.chatgpt.drawings import add_missing_drawings
-from convoviz.chatgpt.layout import layout_pictures, split_layout
+from convoviz.chatgpt.layout import split_layout
+from convoviz.chatgpt.literals import (
+    Pieces,
+    expanded,
+    take_pictures,
+    unescaped_in_code,
+    without_marks,
+)
 from convoviz.chatgpt.textfix import Directive, clean_assistant_text, split_directives
 from convoviz.model import (
     Attachment,
@@ -265,9 +272,6 @@ def _parse_message(
     )
 
 
-_ESCAPE_RE = re.compile(r"<escape>(.*?)</escape>", re.DOTALL)
-
-
 def _interactive_fallback(
     content: dict[str, Any], meta: dict[str, Any], ctx: _Context
 ) -> dict[str, Any]:
@@ -281,17 +285,29 @@ def _interactive_fallback(
     if not isinstance(fallback, str) or not fallback.strip():
         return content
     ctx.diagnostics.count("interactive_replies")
-    # ``<escape>`` wraps a literal character, such as ``<`` in inline code.
-    text = _ESCAPE_RE.sub(r"\1", fallback)
+    # ``<escape>`` wraps a literal character, such as ``<`` in inline code. Outside code it
+    # stays for now: without it, the text it protects could be read as markup.
+    text = unescaped_in_code(fallback)
     # The Markdown version usually leaves the reply's drawings out.
     return {**content, "parts": [add_missing_drawings(_join_parts(content.get("parts")), text)]}
 
 
 def _progress_note(blocks: list[Block]) -> list[Block]:
-    """Put a note's text in the reasoning panel, and what a panel can't hold after it."""
-    text = "\n\n".join(strip_citations(b.text).strip() for b in blocks if isinstance(b, TextBlock))
-    note: list[Block] = [ReasoningBlock(text)] if text else []
-    return note + [b for b in blocks if not isinstance(b, TextBlock | PagesBlock)]
+    """Put a note's text in the reasoning panel, with what a panel can't hold in between."""
+    note: list[Block] = []
+    for block in blocks:
+        if not isinstance(block, TextBlock):
+            note.append(block)
+            continue
+        text = strip_citations(block.text)
+        left_out = len(text) - len(text.lstrip())
+        pictures = tuple(
+            replace(group, start=len(strip_citations(block.text[: group.start])) - left_out)
+            for group in block.pictures
+        )
+        if text := text.strip():
+            note.append(ReasoningBlock(text, pictures=pictures))
+    return note
 
 
 def _content_blocks(
@@ -336,23 +352,27 @@ def _parts(
         if not text.strip():
             return
         if role == "assistant":
-            # Citations first: content_references index into the raw text.
-            block = render_text(text, meta, ctx.diagnostics)
-            for piece in split_directives(block.text):
-                parts = [piece] if isinstance(piece, Directive) else split_layout(piece)
+            # Citations first: content_references index into the raw text. From then on,
+            # code and escaped text are set aside until all else is done.
+            pieces = Pieces()
+            block = resolve_citations(text, meta, ctx.diagnostics, pieces)
+            for piece in split_directives(clean_assistant_text(block.text)):
+                if isinstance(piece, Directive):
+                    body = without_marks(expanded(piece.body, pieces))
+                    parts = [replace(piece, body=body)]
+                else:
+                    parts = split_layout(piece, pieces)
                 for part in parts:
                     if isinstance(part, Directive):
-                        body = clean_assistant_text(strip_citations(part.body))
+                        body = strip_citations(part.body)
                         blocks.append(DocumentBlock(part.title, body, kind=part.label))
                     elif isinstance(part, DrawingBlock):
                         kind = "drawings" if part.svg is not None else "drawings_kept_as_source"
                         ctx.diagnostics.count(kind)
                         blocks.append(part)
                     elif part.strip():
-                        cleaned = clean_assistant_text(part)
-                        shown = tuple(g for g in block.pictures if g.text in cleaned)
-                        shown += layout_pictures(cleaned, f"{node_id}-{len(blocks)}")
-                        blocks.append(TextBlock(cleaned, block.sources, shown))
+                        shown, pictures = take_pictures(part, pieces, f"{node_id}-{len(blocks)}")
+                        blocks.append(TextBlock(shown, block.sources, pictures))
             if pages := pages_found(text, meta):
                 blocks.append(PagesBlock(pages))
         else:

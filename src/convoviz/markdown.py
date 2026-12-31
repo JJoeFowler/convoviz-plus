@@ -169,3 +169,12 @@ def escape_inline(text: str) -> str:
     """Make a short string safe inside link text, headings, or ``<summary>``."""
     text = " ".join(text.split())
     return re.sub(r"([\\`*_\[\]<>#|])", r"\\\1", text)
+
+
+def escape_words(text: str) -> str:
+    """Like :func:`escape_inline`, for words in text that the renderer still changes.
+
+    :func:`math_to_dollars` would take brackets with a backslash for math, so these are
+    entities instead.
+    """
+    return escape_inline(text).replace(r"\[", "&#91;").replace(r"\]", "&#93;")

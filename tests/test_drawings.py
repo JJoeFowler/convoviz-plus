@@ -100,6 +100,19 @@ def test_a_drawing_that_is_there_or_has_no_place_does_not_move_the_others() -> N
     assert text.split() == f"A {first} B {third} C {second}".split()
 
 
+def test_drawings_after_the_same_line_each_go_after_their_own() -> None:
+    one, two = (f'<svg width="{n}" height="9"><g/></svg>' for n in (1, 2))
+    text = f"Same\n\n{one}\n\nSame\n\n{two}\n\nEnd"
+    assert add_missing_drawings(text, "Same\n\nSame\n\nEnd").split() == text.split()
+
+
+def test_a_drawing_shown_as_code_is_not_added_as_a_picture() -> None:
+    drawing = '<svg width="1" height="9"><g/></svg>'
+    shown = f"```xml\n{drawing}\n```"
+    code = f'<CodeBlock language="xml">{drawing}</CodeBlock>'
+    assert add_missing_drawings(code, shown) == shown
+
+
 @pytest.mark.parametrize(
     "drawing",
     [
@@ -205,6 +218,11 @@ _XHTML = 'xmlns="http://www.w3.org/1999/xhtml"'
         f'<table {_XHTML} background="https://example.org/a.png"/>',
         '<g xml:base="https://example.org/"/>',
         "<?xml-stylesheet href='https://example.org/a.css'?><g/>",
+        # Python takes these spaces away, but a browser reads them as part of a file's name.
+        '<use href="&#160;#p"/>',
+        '<use href="&#8195;#p"/>',
+        '<rect fill="url(\u00a0#p)"/>',
+        "<style>{`rect{fill:url(\u3000#p)}`}</style><rect/>",
         "{unknown}",
     ],
 )
@@ -273,11 +291,22 @@ _LINE = " ".join(["1"] * 6_000)
         '<filter id="f"><feGaussianBlur/></filter>' + '<rect filter="url(#f)"/>' * 2_000,
         '<rect style="filter:blur(2px)"/>' * 2_000,
         '<pattern id="a"><rect/></pattern><g><set attributeName="fill" to="url(#a)"/></g>',
+        (
+            f"<style>{{`rect{{filter:{'url(#f) ' * 500}}}`}}</style>"
+            '<filter id="f"><feGaussianBlur stdDeviation="2"/></filter><rect/>'
+        ),
+        f'<path id="p" d="M{_LINE}"/>' + '<use href="#p"/>' * 1_000,
+        '<image href="data:image/gif;base64,AAAA"/>',
+        (
+            f'<filter id="f"><feMerge>{"<feMergeNode/>" * 5_000}</feMerge></filter>'
+            '<rect filter="url(#f)"/>'
+        ),
     ],
     ids=[
         *("copies", "encoded links", "marker", "inherited marker", "styled marker", "circle"),
         *("links with a line break", "line in a style", "marker in a variable"),
         *("animated line", "filters", "blurs", "animated paint"),
+        *("a filter many times", "copies of a long line", "inline picture", "steps of a filter"),
     ],
 )
 def test_a_drawing_too_large_to_draw_stays_source(inside: str) -> None:

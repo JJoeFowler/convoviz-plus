@@ -33,11 +33,17 @@ versions follow [SemVer](https://semver.org).
   default. `--web-pictures` downloads those of older replies from OpenAI's copies
   (`images.openai.com`), and contacts no other site. `--saved-chats FOLDER` takes those of
   newer replies, which the export doesn't say where to find, from chats saved with the
-  browser extension AI Chat Exporter. They are saved in a `web-pictures` folder beside
-  the note, and kept when the address stops working.
+  browser extension AI Chat Exporter, if the whole reply is the same there. They are
+  saved in a `web-pictures` folder beside the note, and kept when the address stops
+  working or a later export no longer has them.
 
 ### Fixed
 
+- Code in a ChatGPT reply is never changed by the cleanups meant for its text, such as
+  the removal of old citation marks.
+- A note you edited stays where it is when the layout changes, and so do the files beside
+  it. They are also kept when a note can't be written.
+- Progress notes in ChatGPT's reasoning keep their drawings and the pages they found.
 - Lists of web pictures in a ChatGPT export that gives no position for them were left out.
   They are now put at the reply's picture markers, as links to the pages.
 - A note that has to take a distinct name, because another chat on the same day has

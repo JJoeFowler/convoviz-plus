@@ -14,7 +14,8 @@ take a browser forever (:func:`_is_safe`). Any other one is kept as its source.
 from __future__ import annotations
 
 import re
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
@@ -23,10 +24,12 @@ from genui_svg_render import ExprError, genui_svg_to_svg
 from convoviz.markdown import split_fenced
 from convoviz.model import DrawingBlock, strip_citations
 
-# Inline code, which ends with its paragraph, or the start of a drawing. A bare <svg> is
-# someone writing about the tag: a drawing always says at least how large it is.
+# Inline code, which ends with its paragraph, a component that shows its text as it is, or
+# the start of a drawing. A bare <svg> is someone writing about the tag: a drawing always
+# says at least how large it is.
 _CODE_OR_SVG_RE = re.compile(
     r"(?<!`)(?P<ticks>`+)(?!`)(?:[^\n]|\n(?![ \t]*\n))+?(?<!`)(?P=ticks)(?!`)"
+    r"|<(?P<literal>CodeBlock|escape)(?=[\s/>])"
     r"|<svg(?=\s+[\w:-]+\s*=)"
 )
 # What matters inside a drawing: where it could end, and what could hide that.
@@ -38,6 +41,7 @@ _CAPTION_RE = re.compile(
     r"\s*<caption\b[^<>]*(?<!/)>((?:[^<]|<(?!/?caption\b|svg\b))*+)</caption\s*>"
 )
 _TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
+_ESCAPE_TAG_RE = re.compile(r"</?escape>")
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +87,7 @@ def add_missing_drawings(markup: str, fallback: str) -> str:
     offset = 0
     for line in fallback.splitlines(keepends=True):
         offset += len(line)
-        line_ends.setdefault(_letters(line), []).append(offset)
+        line_ends.setdefault(_letters(_ESCAPE_TAG_RE.sub("", line)), []).append(offset)
     kept: dict[str, list[int]] = {}
     for found in _find(fallback):
         kept.setdefault(_letters(found.source), []).append(found.end)
@@ -91,7 +95,8 @@ def add_missing_drawings(markup: str, fallback: str) -> str:
 
     missing: list[tuple[int, str]] = []
     # How far the Markdown has been matched, and where a drawing goes that directly
-    # follows another one.
+    # follows another one. That place can be before the end of the matched line, so it
+    # can't tell which of two equal lines was already used.
     cursor = place = previous_end = 0
     for found in drawings:
         between = markup[previous_end : found.start]
@@ -104,9 +109,10 @@ def add_missing_drawings(markup: str, fallback: str) -> str:
             place = len(fallback)
             for key in reversed(lines):
                 ends = line_ends.get(key, [])
-                index = bisect_left(ends, cursor)
+                index = bisect_right(ends, cursor)
                 if index < len(ends):
-                    cursor = place = _paragraph_end(fallback, ends[index], fences)
+                    cursor = ends[index]
+                    place = _paragraph_end(fallback, cursor, fences)
                     break
         missing.append((place, found.markup))
 
@@ -166,7 +172,8 @@ def _find(text: str) -> list[_Found]:
     fences = _fences(text)
     found: list[_Found] = []
     position = 0
-    braces = True
+    ends = DrawingEnds(text)
+    unclosed: set[str] = set()
     while match := _CODE_OR_SVG_RE.search(text, position):
         fence = bisect_right(fences, match.start(), key=lambda f: f[0]) - 1
         if fence >= 0 and match.start() < fences[fence][1]:
@@ -175,13 +182,19 @@ def _find(text: str) -> list[_Found]:
         if match["ticks"]:
             position = match.end()
             continue
+        if name := match["literal"]:
+            # A drawing in here is an example of the code, not one that the reply shows.
+            position = match.end()
+            closing = (
+                None if name in unclosed else re.compile(rf"</{name}\s*>").search(text, position)
+            )
+            if closing is None:
+                unclosed.add(name)
+            else:
+                position = closing.end()
+            continue
         start = match.start()
-        end = _drawing_end(text, start) if braces else None
-        if end is None:
-            # Without expressions when one never closes, such as a lone brace in its text.
-            # That took reading to the end of the text, so it is tried only once.
-            braces = False
-            end = _drawing_end(text, start, braces=False)
+        end = ends.after(start)
         if end is None:
             break  # cut off mid-drawing: nothing after it can be told apart
         if text[end - 2] != "/" and not _CONTENT_RE.search(text, start + 1, end):
@@ -192,6 +205,28 @@ def _find(text: str) -> list[_Found]:
         position = caption.end() if caption else end
         found.append(_Found(start, position, text[start:end], words))
     return found
+
+
+class DrawingEnds:
+    """Where the drawings of one text end. Reads no part of it over and over."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+        self._braces = True
+        self._cut_off = False
+
+    def after(self, start: int) -> int | None:
+        """Just past the drawing at ``start``, or None if it or an earlier one never ends."""
+        if self._cut_off:
+            return None
+        end = _drawing_end(self._text, start) if self._braces else None
+        if end is None:
+            # Without expressions when one never closes, such as a lone brace in its text.
+            # That took reading to the end of the text, so it is tried only once.
+            self._braces = False
+            end = _drawing_end(self._text, start, braces=False)
+        self._cut_off = end is None
+        return end
 
 
 def _drawing_end(text: str, start: int, *, braces: bool = True) -> int | None:
@@ -298,6 +333,8 @@ def _to_svg(source: str) -> str | None:
     # A document type's entities can grow without limit, and an instruction can load.
     if not svg.startswith("<svg") or "<!DOCTYPE" in svg or "<!ENTITY" in svg or "<?" in svg:
         return None
+    if len(svg) > _MAX_LENGTH:
+        return None
     try:
         root = ET.fromstring(svg)  # noqa: S314 - no document type, so no entities
         if not _is_safe(root) or _drawn(root) > _MAX_DRAWN:
@@ -320,12 +357,13 @@ _XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
 _XML = "{http://www.w3.org/XML/1998/namespace}"
 
 # Every element a drawing may use. Missing on purpose: script, foreignObject, feImage,
-# and what only other kinds of document have.
+# and what only other kinds of document have. Also image: a few bytes of a picture can
+# unpack to gigabytes, or to an animation, and ChatGPT draws with shapes.
 _ELEMENTS = frozenset(
     _SVG + name
     for name in (  # noqa: SIM905 - a list would take a line for each
         "a animate animateMotion animateTransform circle clipPath defs desc ellipse filter g"
-        " image line linearGradient marker mask metadata mpath path pattern polygon polyline"
+        " line linearGradient marker mask metadata mpath path pattern polygon polyline"
         " radialGradient rect set stop style svg switch symbol text textPath title tspan use"
         " view feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix"
         " feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA"
@@ -343,11 +381,15 @@ _ANIMATED = frozenset(
         " visibility width x x1 x2 y y1 y2"
     ).split()
 )
-_INLINE_IMAGE_RE = re.compile(r"data:image/(?:png|jpeg|gif|webp);", re.IGNORECASE)
-_LOADS_RE = re.compile(r"\\|@import|image-set|\bsrc\(|url\(\s*+[\"']?+\s*+(?!#)", re.IGNORECASE)
+# What a browser skips before an address. Python's own idea of a space is wider: with a
+# no-break space before it, "#a" is a file beside the drawing, not a part of the drawing.
+_SPACES = " \t\n\r\f"
+_LOADS_RE = re.compile(
+    rf"\\|@import|image-set|\bsrc\(|url\([{_SPACES}]*+[\"']?+[{_SPACES}]*+(?!#)", re.IGNORECASE
+)
 # What a style could hide from the count below: variables, and lines drawn by a rule.
 _HIDES_RE = re.compile(r"--|\b(?:path|shape)\(", re.IGNORECASE)
-_REFERENCE_RE = re.compile(r"url\(\s*+[\"']?+\s*+#([^\"'()]*)", re.IGNORECASE)
+_REFERENCE_RE = re.compile(rf"url\([{_SPACES}]*+[\"']?+[{_SPACES}]*+#([^\"'()]*)", re.IGNORECASE)
 # A reference written in any other way could mean something else to a browser.
 _ID_RE = re.compile(r"[\w.:-]*")
 _ANIMATION_VALUES = ("values", "from", "to", "by")
@@ -362,11 +404,8 @@ def _is_safe(root: ET.Element) -> bool:
             return False
         for name, value in element.attrib.items():
             if name in ("href", _XLINK_HREF):
-                link = value.strip()
-                if link.startswith("#"):
-                    if not _ID_RE.fullmatch(link[1:]):
-                        return False
-                elif not _INLINE_IMAGE_RE.match(link):
+                link = value.strip(_SPACES)
+                if not link.startswith("#") or not _ID_RE.fullmatch(link[1:]):
                     return False
                 continue
             if name.startswith("aria-"):
@@ -378,11 +417,11 @@ def _is_safe(root: ET.Element) -> bool:
             references = _REFERENCE_RE.findall(value)
             if references and name in _ANIMATION_VALUES:
                 return False
-            if not all(_ID_RE.fullmatch(reference.strip()) for reference in references):
+            if not all(_ID_RE.fullmatch(reference.strip(_SPACES)) for reference in references):
                 return False
             if name.startswith(_XML) and name not in (f"{_XML}space", f"{_XML}lang"):
                 return False
-            if name == "attributeName" and value.strip() not in _ANIMATED:
+            if name == "attributeName" and value.strip(_SPACES) not in _ANIMATED:
                 return False
     return True
 
@@ -390,7 +429,7 @@ def _is_safe(root: ET.Element) -> bool:
 def _is_plain_css(css: str | None) -> bool:
     css = css or ""
     return not (_LOADS_RE.search(css) or _HIDES_RE.search(css)) and all(
-        _ID_RE.fullmatch(reference.strip()) for reference in _REFERENCE_RE.findall(css)
+        _ID_RE.fullmatch(reference.strip(_SPACES)) for reference in _REFERENCE_RE.findall(css)
     )
 
 
@@ -400,6 +439,12 @@ _MAX_DRAWN = 100_000
 # Each step of a filter, such as a blur, takes a browser as long as this many shapes.
 _FILTER_COST = 150
 _BLUR_RE = re.compile(r"\b(?:blur|drop-shadow)\(", re.IGNORECASE)
+# The steps of a filter whose own work grows with a number it is given.
+_OCTAVES_RE = re.compile(r"\s*(\d+)\s*")
+# This many points of a line, or letters, take a browser as long as one shape.
+_POINTS_PER_SHAPE = 10
+# Longer than any real drawing: those have some thousands of characters.
+_MAX_LENGTH = 2_000_000
 # At least one for each point of a line: every number and command of its path.
 _POINT_RE = re.compile(r"\d*\.\d+|\d+|[A-Za-z]")
 _GRADIENTS = (f"{_SVG}linearGradient", f"{_SVG}radialGradient")
@@ -412,6 +457,27 @@ def _points(element: ET.Element) -> int:
     """The most points any one line that the element describes can have."""
     names = ("d", "points", *_ANIMATION_VALUES)
     return max(len(_POINT_RE.findall(element.get(name, ""))) for name in names)
+
+
+def _letters_shown(element: ET.Element) -> int:
+    """How many letters stand directly in the element, or between its children."""
+    return len(element.text or "") + sum(len(child.tail or "") for child in element)
+
+
+def _steps(used: ET.Element) -> int:
+    """How many steps a filter has, counting a costly one more than once."""
+    steps = 0
+    for step in used.iter():
+        if step is used:
+            continue
+        steps += 1
+        if step.tag == f"{_SVG}feTurbulence":
+            octaves = _OCTAVES_RE.fullmatch(step.get("numOctaves", ""))
+            steps += int(octaves[1][:9]) if octaves else 0
+        elif step.tag == f"{_SVG}feConvolveMatrix":
+            # It reads this many neighbors of every pixel.
+            steps += len(_POINT_RE.findall(step.get("kernelMatrix", ""))) // 10
+    return steps
 
 
 def _drawn(root: ET.Element) -> int:
@@ -445,15 +511,15 @@ def _drawn(root: ET.Element) -> int:
         parts = [count(child) for child in element]
         if element.tag != f"{_SVG}a" and element.tag not in _ANIMATIONS:
             parts.append(count(by_id.get(_link(element))))
-        own = 1
+        own = 1 + (_points(element) + _letters_shown(element)) // _POINTS_PER_SHAPE
         painted = 1
         marked = 0
         for name, value in element.attrib.items():
             own += _FILTER_COST * len(_BLUR_RE.findall(value))
             for reference in _REFERENCE_RE.findall(value):
-                used = by_id.get(reference.strip())
+                used = by_id.get(reference.strip(_SPACES))
                 if used is not None and used.tag == f"{_SVG}filter":
-                    own += _FILTER_COST * len(used)  # once for all that is inside
+                    own += _FILTER_COST * _steps(used)  # once for all that is inside
                     continue
                 size = count(used)[0]
                 painted += size
@@ -470,13 +536,13 @@ def _drawn(root: ET.Element) -> int:
     # drawn for every element, and a marker at every point. A gradient draws nothing.
     if "marker" not in css.lower():
         points = 0
-    painters = {by_id.get(reference.strip()) for reference in _REFERENCE_RE.findall(css)} - {None}
+    painters = Counter(by_id.get(name.strip(_SPACES)) for name in _REFERENCE_RE.findall(css))
     steps = len(_BLUR_RE.findall(css))
-    for element in painters:
+    for element, times in painters.items():
         if element is None or element.tag in _GRADIENTS:
             continue
         if element.tag == f"{_SVG}filter":
-            steps += len(element)
+            steps += times * _steps(element)  # a rule can apply the same filter again and again
         else:
             drawn *= 1 + count(element)[0] * (1 + points)
     return drawn * (1 + _FILTER_COST * steps)
@@ -484,5 +550,5 @@ def _drawn(root: ET.Element) -> int:
 
 def _link(element: ET.Element) -> str:
     """The id that the element's link names, or nothing."""
-    link = (element.get("href") or element.get(_XLINK_HREF) or "").strip()
+    link = (element.get("href") or element.get(_XLINK_HREF) or "").strip(_SPACES)
     return link[1:] if link.startswith("#") else ""

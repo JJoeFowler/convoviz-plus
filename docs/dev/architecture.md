@@ -19,7 +19,8 @@ input paths ─► source.py ─► export.py ─► load.py ─┬─► chatgp
 | `chatgpt/files.py` | `AssetIndex`, which resolves `sediment://file_…` pointers to `.dat` members, original names and MIME types, and the library-file listing. |
 | `chatgpt/parse.py` | Raw conversation dict → `Conversation`. Every judgement about ChatGPT's message zoo lives here: what is hidden, what a tool call becomes, and how Canvas edits are replayed per branch. |
 | `chatgpt/citations.py` | Private-use citation markers and `content_references` → neutral `Source`s, with encoded markers in the text. |
-| `chatgpt/layout.py` | Layout components in replies (`<box>`, `<table-row>`, `<Entity>`) → Markdown. Reads them into a tree, outside code, and writes the tree out. |
+| `chatgpt/literals.py` | Sets aside what a reply shows as it is (code, `<CodeBlock>`, `<escape>`) before anything else reads the text, and puts it back at the end. A private-use mark holds its place. Web pictures keep their place the same way, so nothing is searched for afterwards. |
+| `chatgpt/layout.py` | Layout components in replies (`<box>`, `<table-row>`, `<Entity>`) → Markdown. Reads them into a tree and writes the tree out. |
 | `chatgpt/drawings.py` | Drawings in interactive replies → `DrawingBlock`s. Finds them in the markup, puts them back into the Markdown version, converts them with `genui-svg-render`, and saves as SVG only what can't run or load anything. |
 | `chatgpt/textfix.py` | ChatGPT-only prose cleanups (`:::writing{}` directives, `sandbox:` links). |
 | `claude/extras.py` | Projects (`projects/*.json`) and memory (`memories/*.json`) → `Project` and `Memory`, rendered as `projects/<name>.md` and `Claude memory.md`. Matched by path, including a ZIP's single top folder (`ExportSource.root_prefix`). |
@@ -31,7 +32,7 @@ input paths ─► source.py ─► export.py ─► load.py ─┬─► chatgp
 | `markdown.py` | Code-aware text utilities: transform prose without touching code, close fences, math delimiters, escaping. |
 | `fsnames.py` | Safe file names that keep any script (Cyrillic, CJK, emoji…). |
 | `assets.py` | Copies attachments under readable names with real extensions (magic-byte sniffing for `.dat`). |
-| `pictures.py` | Web pictures ChatGPT showed: downloaded from OpenAI's copies, or taken from chats saved with AI Chat Exporter. The only module that can go online, and only if asked. |
+| `pictures.py` | Web pictures ChatGPT showed: downloaded from OpenAI's copies, or taken from chats saved with AI Chat Exporter. The only module that can go online, and only if asked. A saved chat's picture is used only if the whole reply is the same. |
 | `writer.py` | Output layout and the incremental `state.json` logic. Writes `index.md`, `Conversations.base`, `Custom instructions.md`, `Claude memory.md`, and the `canvas/`, `artifacts/`, `drawings/` and `projects/` files. |
 | `stats.py` / `insights.py` | Usage aggregates → a self-contained HTML page of hand-built SVG charts. |
 | `census.py` | The anonymous structure report behind `convoviz inspect`. |
