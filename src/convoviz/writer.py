@@ -613,14 +613,16 @@ class Writer:
         if instructions is not None:
             self._write_managed(INSTRUCTIONS_PAGE, instructions.encode())
             pages.append(("Custom instructions", INSTRUCTIONS_PAGE))
-        # A project that is no longer in the export may have had the name of one that is.
+        # A project that is no longer in the export may have had the name of one that is. Its
+        # documents keep that name for it too, even if its note is gone.
         present = {f"project:{project.id}" for project in export.projects}
-        taken = [
-            rel
+        taken = {
+            name if inside else name.removesuffix(".md")
             for rel, owner in self.state.owners.items()
             if owner.startswith("project:") and owner not in present
-            if PurePosixPath(rel).parent.as_posix() == PROJECTS_DIR and (self.output / rel).exists()
-        ]
+            if rel.startswith(f"{PROJECTS_DIR}/") and (self.output / rel).exists()
+            for name, inside, _ in [rel.removeprefix(f"{PROJECTS_DIR}/").partition("/")]
+        }
         for path, project in project_paths(export.projects, taken).items():
             owner = f"project:{project.id}"
             docs = project_doc_paths(path, project)

@@ -106,6 +106,7 @@ _LOOKUP_RE = re.compile(r"turn\d+\w+\.\w+")
 _PICTURES = ("AsyncImage", "AsyncImageGroup")
 # How much of a line is needed to tell the list, the quote or the table it is in.
 _BEGINNING = 40
+_LONGEST_ITEM = 20_000  # letters between a list mark and what is still in its item
 _SEVERAL_PICTURES = "Pictures from the web were"
 _CITE_RE = re.compile(re.escape(CITE_OPEN) + r"[\d,]*" + re.escape(CITE_CLOSE))
 _DRAFT_RE = re.compile(r"(?P<ticks>`+)|(?P<svg><svg(?=\s+[\w:-]+\s*=))|<WritingBlock(?=[\s/>])")
@@ -143,6 +144,30 @@ def _is_in_item(line: str) -> bool:
     """Whether ``line`` is in a list, a quote or a table that the reply wrote as Markdown."""
     marks = LIST_MARKS_RE.match(line)
     return line.lstrip().startswith("|") or bool(marks and marks[0].strip())
+
+
+def _is_below_item(out: list[str], line: str) -> bool:
+    """Whether ``line``, which is empty so far, is indented to go on with a list item above."""
+    column = len(line.expandtabs(4))
+    if line.strip() or not column:
+        return False
+    pieces: list[str] = []
+    length = 0
+    for piece in reversed(out):
+        pieces.append(piece)
+        length += len(piece)
+        if length > _LONGEST_ITEM:
+            break
+    for above in reversed("".join(reversed(pieces)).split("\n")[:-1]):
+        if not above.strip():
+            continue
+        marks = LIST_MARKS_RE.match(above)
+        if marks and marks[0].strip():
+            if column >= len(marks[0].expandtabs(4)):
+                return True
+        elif not above[0].isspace():
+            return False
+    return False
 
 
 def _is_in_row(out: list[str], after: _Node | str) -> bool:
@@ -414,7 +439,9 @@ class _Writer:
             if block and child.name in _PICTURES:
                 # A paragraph of its own would end the list, quote or table.
                 after = node.children[index + 1] if index + 1 < len(node.children) else ""
-                block = not (_is_in_item(begin) or _is_in_row(out, after))
+                block = not (
+                    _is_in_item(begin) or _is_below_item(out, begin) or _is_in_row(out, after)
+                )
             text = self._node(child, block=block)
             if block or (child.name == "math" and text.startswith("$$")):
                 out.append(f"\n\n{text}\n\n")

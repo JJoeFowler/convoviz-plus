@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import itertools
 import re
 from collections import Counter
 from dataclasses import dataclass, replace
@@ -718,17 +719,29 @@ _TEXT_SUFFIXES = frozenset(
 def project_paths(projects: list[Project], taken: Iterable[str] = ()) -> dict[str, Project]:
     """``projects/<name>.md`` for each project (plus the id when names clash).
 
-    ``taken`` has the notes of projects that are not among these, and must be left alone.
+    ``taken`` has the names, of notes and of folders, that must be left alone: those of
+    projects that are not among these.
     """
-    stems = Counter(safe_stem(p.name).casefold() for p in projects)
-    stems.update({PurePosixPath(path).stem.casefold(): 1 for path in taken})
-    paths: dict[str, Project] = {}
-    for project in projects:
-        stem = safe_stem(project.name)
-        if stems[stem.casefold()] > 1:
-            stem = f"{stem} ({project.id.replace('-', '')[:8]})"
-        paths[f"{PROJECTS_DIR}/{stem}.md"] = project
-    return paths
+    used = Counter({name.casefold() for name in taken})
+    used.update(safe_stem(p.name).casefold() for p in projects)
+    names: dict[str, str] = {}
+    for project in sorted(projects, key=lambda p: p.id):
+        stem = name = safe_stem(project.name)
+        if _clashes(name, used) > 1:
+            made = name = f"{stem} ({project.id.replace('-', '')[:8]})"
+            for number in itertools.count(2):
+                if not _clashes(name, used):
+                    break
+                name = f"{made} ({number})"
+            used[name.casefold()] += 1
+        names[project.id] = name
+    return {f"{PROJECTS_DIR}/{names[project.id]}.md": project for project in projects}
+
+
+def _clashes(name: str, used: Counter[str]) -> int:
+    """How many have the name. The folder of "a.md" would be where the note of "a" is."""
+    name = name.casefold()
+    return sum(used[same] for same in {name, f"{name}.md", name.removesuffix(".md")})
 
 
 def project_doc_paths(note_path: str, project: Project) -> list[str]:

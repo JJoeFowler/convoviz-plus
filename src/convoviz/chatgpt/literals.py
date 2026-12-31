@@ -139,6 +139,29 @@ def shown_length(text: str) -> int:
 # --------------------------------------------------------------------------- setting aside
 
 
+# An old source mark right after the end of a code block, where it would keep the block open.
+# So would the end of a sentence after it, which says nothing by itself.
+_AFTER_CODE = r"[ \t]*(?:【\d+†[^】]{0,80}】[ \t]*)+[.,;:]?[ \t\r]*"
+
+
+def without_marks_after_code(text: str) -> str:
+    """The text without the old source marks that stand right after a code block.
+
+    A line in the block that only looks like its end is code, and stays as it is.
+    """
+    if "【" not in text:
+        return text
+    marks: list[tuple[int, int]] = []
+    for _ in _literals(text, marks=marks):
+        pass
+    kept: list[str] = []
+    position = 0
+    for start, end in marks:
+        kept.append(text[position:start])
+        position = end
+    return "".join(kept) + text[position:]
+
+
 def hold_literals(text: str, pieces: Pieces) -> str:
     """Set aside the code and the escaped text of a reply. Inline code stays in place."""
     out: list[str] = []
@@ -200,11 +223,16 @@ class InlineCode:
         return closing.end() if closing else None
 
 
-def _literals(text: str, *, in_draft: bool = False) -> Iterator[tuple[int, int, Held | None]]:
+def _literals(
+    text: str, *, in_draft: bool = False, marks: list[tuple[int, int]] | None = None
+) -> Iterator[tuple[int, int, Held | None]]:
     """Each literal part, in order: its start, its end, and what to set aside.
 
     Whichever starts first owns all up to its end. Inline code has nothing to set aside,
     and neither has a drawing, which is skipped: what is in one is part of it.
+
+    With ``marks``, old source marks may follow the end of a code block, and where they are
+    is added to it.
     """
     if not ("`" in text or "~~~" in text or "<" in text or _MAYBE_DEEP_RE.search(text)):
         return
@@ -226,7 +254,7 @@ def _literals(text: str, *, in_draft: bool = False) -> Iterator[tuple[int, int, 
         elif match is not None and match.start() >= position:
             position = match.end()
             if _is_fence(match):
-                held = _fence(text, match)
+                held = _fence(text, match, marks)
                 start, position = match.start("fence"), match.start("fence") + len(held.source)
                 yield start, position, held
             elif match["svg"]:
@@ -254,14 +282,20 @@ def _literals(text: str, *, in_draft: bool = False) -> Iterator[tuple[int, int, 
                     piece = _code_block(attributes, body) if body.strip() else ""
                     yield start, position, Held(piece, text[start:position])
                 elif tag == "WritingBlock":
-                    for first, last, held in _literals(body, in_draft=True):
+                    inside: list[tuple[int, int]] | None = None if marks is None else []
+                    for first, last, held in _literals(body, in_draft=True, marks=inside):
                         yield opened + first, opened + last, held
+                    _add_marks(marks, inside, opened)
                 elif closing:
                     math = math or _Math(text)
                     after = text[position : position + 1]
                     yield start, opened, Held("")
-                    for first, last, held in _escaped(body, after, in_math=start in math):
+                    inside = None if marks is None else []
+                    for first, last, held in _escaped(
+                        body, after, in_math=start in math, marks=inside
+                    ):
                         yield opened + first, opened + last, held
+                    _add_marks(marks, inside, opened)
                     yield closing.start(), position, Held("")
             else:
                 # Up to the end of its paragraph; without an end, only the backticks.
@@ -273,6 +307,14 @@ def _literals(text: str, *, in_draft: bool = False) -> Iterator[tuple[int, int, 
             match = _LITERAL_RE.search(text, position)
 
 
+def _add_marks(
+    marks: list[tuple[int, int]] | None, inside: list[tuple[int, int]] | None, offset: int
+) -> None:
+    """Add those that were found in a part of the text, which starts at ``offset``."""
+    if marks is not None and inside:
+        marks += [(offset + start, offset + end) for start, end in inside]
+
+
 def _is_fence(match: re.Match[str]) -> bool:
     """Whether a match with a fence starts a code block. With backticks after it, it's inline."""
     return bool(match["fence"]) and not (match["fence"][0] == "`" and "`" in match["info"])
@@ -282,15 +324,18 @@ def _ticks_end(match: re.Match[str]) -> int:
     return match.end("ticks") if match["ticks"] else match.end("fence")
 
 
-def _fence(text: str, match: re.Match[str]) -> Held:
+def _fence(text: str, match: re.Match[str], marks: list[tuple[int, int]] | None = None) -> Held:
     """The fenced code block that starts at ``match``, closed if the reply was cut off."""
     fence = match["fence"]
     # One indented by four more is part of the code.
     deepest = len(match["indent"]) + 3
     closing = re.compile(
-        rf"^[ \t>]{{0,{deepest}}}{re.escape(fence)}{re.escape(fence[0])}*[ \t]*$",
+        rf"^[ \t>]{{0,{deepest}}}{re.escape(fence)}{re.escape(fence[0])}*"
+        rf"(?:[ \t]*|(?P<marks>{'(?!)' if marks is None else _AFTER_CODE}))$",
         re.MULTILINE,
     ).search(text, match.end())
+    if marks is not None and closing and closing["marks"]:
+        marks.append(closing.span("marks"))
     source = code = text[match.start("fence") : closing.end() if closing else len(text)]
     if closing is None:
         below = re.sub(r"[^>\s]", " ", match["indent"])
@@ -356,14 +401,16 @@ class _Math:
         return index >= 0 and position < self._ranges[index][1]
 
 
-def _escaped(body: str, after: str, *, in_math: bool) -> Iterator[tuple[int, int, Held | None]]:
+def _escaped(
+    body: str, after: str, *, in_math: bool, marks: list[tuple[int, int]] | None = None
+) -> Iterator[tuple[int, int, Held | None]]:
     """The parts of what is between ``<escape>`` tags, and ``after`` is what comes next.
 
     The tags keep ChatGPT from reading a component there. It is still Markdown, and can be
     a whole code block, so only the start of a tag needs something done to it.
     """
     position = 0
-    for start, end, held in [*_fences_and_code(body), (len(body), len(body), None)]:
+    for start, end, held in [*_fences_and_code(body, marks), (len(body), len(body), None)]:
         words = body[position:start]
         if words.strip():
             follows = body[start : start + 1] or after
@@ -374,13 +421,15 @@ def _escaped(body: str, after: str, *, in_math: bool) -> Iterator[tuple[int, int
         position = end
 
 
-def _fences_and_code(body: str) -> Iterator[tuple[int, int, Held | None]]:
+def _fences_and_code(
+    body: str, marks: list[tuple[int, int]] | None
+) -> Iterator[tuple[int, int, Held | None]]:
     inline = InlineCode(body)
     position = 0
     while match := _LITERAL_RE.search(body, position):
         position = match.end()
         if _is_fence(match):
-            held = _fence(body, match)
+            held = _fence(body, match, marks)
             position = match.start("fence") + len(held.source)
             yield match.start("fence"), position, held
         elif ticks := match["ticks"] or match["fence"]:

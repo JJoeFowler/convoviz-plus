@@ -28,6 +28,7 @@ from convoviz.chatgpt.literals import (
     expanded,
     hold_literals,
     take_pictures,
+    without_marks_after_code,
     without_strays,
 )
 from convoviz.markdown import link_url, map_prose, split_fenced
@@ -43,12 +44,6 @@ _OPEN, _SEP, _CLOSE = "\ue200", "\ue202", "\ue201"
 _MARKER_RE = re.compile(r"\ue200([A-Za-z_]+)((?:\ue202[^\ue200\ue201\ue202]*)*)\ue201")
 _PUA_RE = re.compile(r"[\ue200-\ue2ef]")  # those after it are the marks of ``literals``
 _BARE_CITE_RE = re.compile(r"cite(?:turn\d+[a-z_]+\d+(?:L\d+-L\d+)?)+")
-# An old marker right after the end of a code block, where it would keep the block open. So
-# would the end of a sentence after it, which says nothing by itself.
-_AFTER_FENCE_RE = re.compile(
-    r"^([ \t]*(?:>[ \t]*)*(?:`{3,}|~{3,}))[ \t]*(?:【\d+†[^】]{0,80}】[ \t]*)+[.,;:]?[ \t\r]*$",
-    re.MULTILINE,
-)
 _LEGACY_PLACEHOLDER_RE = re.compile(r"【\d+(?:†[^】]{0,80})?】")
 _ANY_MARKER_RE = re.compile(r"[\ue200-\ue2ff【]")
 _CITE_TAG_RE = re.compile(r"<Cite\s+refs?=([^<>]*?)/>")
@@ -139,7 +134,7 @@ def resolve_citations(
 
     # A private-use character is never part of code. All that comes after this is about
     # ordinary text only.
-    text = _AFTER_FENCE_RE.sub(r"\1", _PUA_RE.sub("", text))
+    text = without_marks_after_code(_PUA_RE.sub("", text))
     text = hold_literals(text, pieces)
 
     if "<Cite" in text:

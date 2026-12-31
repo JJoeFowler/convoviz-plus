@@ -14,7 +14,7 @@ from convoviz.claude import parse_conversation as parse_claude
 from convoviz.diagnostics import Diagnostics
 from convoviz.load import LoadedExport
 from convoviz.model import Project, ProjectDoc
-from convoviz.render import RenderOptions
+from convoviz.render import RenderOptions, project_paths
 from convoviz.writer import Writer, WriteReport
 
 if TYPE_CHECKING:
@@ -667,3 +667,46 @@ def test_a_file_of_another_owner_is_not_taken_over(tmp_path: Path) -> None:
         _write_claude(out, [], [project(2, name, "another")])
         texts = {p.read_text(encoding="utf-8").strip() for p in out.rglob("spec*.txt")}
         assert "the only copy" in texts
+
+
+@pytest.mark.parametrize("name", ["Work", "Work.md", "v1.2"])
+def test_the_documents_of_an_archived_project_are_kept_without_its_note(
+    tmp_path: Path, name: str
+) -> None:
+    def project(identity: str, text: str) -> Project:
+        return Project(identity, name, docs=(ProjectDoc("spec.txt", text),))
+
+    out = tmp_path / "out"
+    _write_claude(out, [], [project("1" * 8, "the only copy")])
+    (out / f"projects/{name}.md").unlink()
+    _write_claude(out, [], [project("2" * 8, "another")])
+    documents = out / "projects"
+    assert (documents / name / "spec.txt").read_text(encoding="utf-8") == "the only copy\n"
+    made = documents / f"{name} (22222222)" / "spec.txt"
+    assert made.read_text(encoding="utf-8") == "another\n"
+
+
+@pytest.mark.parametrize("together", [True, False])
+def test_a_project_is_not_called_like_the_note_of_another(
+    tmp_path: Path, *, together: bool
+) -> None:
+    first, second = (
+        Project(str(n) * 8, name, docs=(ProjectDoc("spec.txt", name),))
+        for n, name in enumerate(["plan", "plan.md"])
+    )
+    out = tmp_path / "out"
+    _write_claude(out, [], [first])
+    _write_claude(out, [], [first, second] if together else [second])
+    texts = {p.read_text(encoding="utf-8").strip() for p in out.rglob("spec.txt")}
+    assert texts == {"plan", "plan.md"}
+
+
+def test_the_name_made_for_a_project_is_not_taken_either() -> None:
+    first, second = (Project(f"{n * 8}-{n}", "Work") for n in "12")
+    literal = Project("3", "work (22222222)")
+    paths = project_paths([literal, second, first], ["Work (11111111)"])
+    assert {path: project.id for path, project in paths.items()} == {
+        "projects/Work (11111111) (2).md": first.id,
+        "projects/Work (22222222) (2).md": second.id,
+        "projects/work (22222222).md": literal.id,
+    }

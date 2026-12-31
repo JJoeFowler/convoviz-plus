@@ -274,3 +274,37 @@ def test_old_markers_stay_in_code_and_go_after_it() -> None:
 def test_a_mark_after_code_never_keeps_the_code_open(before: str, after: str) -> None:
     code = f"{before}```\n{before}x = 1\n{before}```"
     assert _render(f"{code}{after}\n\nWords【4†source】.").text == f"{code}\n\nWords."
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "````\n```【1†src】.\n````",
+        "~~~\n```【1†src】.\n~~~",
+        "```\n~~~【1†src】.\n```",
+        "````md\n```\nx = 1\n```【1†src】.\n````",
+    ],
+)
+def test_what_looks_like_the_end_of_the_code_stays_in_it(code: str) -> None:
+    assert _render(f"{code}【2†src】.\n\nWords【4†source】.").text == f"{code}\n\nWords."
+
+
+def test_a_mark_in_a_component_with_code_stays() -> None:
+    text = '<CodeBlock language="md">\n```\nx\n```【1†src】.\n</CodeBlock>'
+    assert _render(text).text == text
+
+
+def test_marks_after_code_go_from_an_escaped_part_too() -> None:
+    text = "<escape>\n```\nx\n```【1†src】.\n</escape>\n\nWords."
+    assert _render(text).text == "```\nx\n```\n\nWords."
+
+
+def test_many_marks_after_code_are_removed_quickly() -> None:
+    start = time.perf_counter()
+    assert "【" not in _render("```\nx\n```【1†src】\n" * 50_000).text
+    assert time.perf_counter() - start < 5
+
+
+def test_a_mark_after_code_in_a_list_goes() -> None:
+    code = "- ```py\n  x = 1\n  ```"
+    assert _render(f"{code}【1†src】.\n\nWords.").text == f"{code}\n\nWords."

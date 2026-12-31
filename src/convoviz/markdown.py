@@ -162,12 +162,18 @@ def pipes_escaped(text: str) -> str:
 def _prose_pipes_escaped(text: str) -> str:
     # In math, a pipe with a backslash is a double line. The table would take the backslash
     # away, and leave a single one.
-    text = _INLINE_MATH_RE.sub(lambda m: m[0].replace("\\|", "\\Vert "), text)
+    for math in (_INLINE_MATH_RE, _DISPLAY_MATH_RE, _DOLLARS_RE, _DOLLAR_RE):
+        text = math.sub(lambda m: _DOUBLE_LINE_RE.sub(r"\1\\Vert ", m[0]), text)
     return _BARE_PIPE_RE.sub(r"\1\\|", text)
 
 
 _DISPLAY_MATH_RE = re.compile(r"\\\[(.+?)\\\]", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"\\\((.+?)\\\)", re.DOTALL)
+_DOLLARS_RE = re.compile(r"(?<![\\$])\$\$(?:\\.|[^\\$\n])+\$\$(?!\$)")
+# Between single dollars it is math only without a space at either end, and never with a digit
+# or a word right outside or a digit first: "$5 or $6" and "US$5" are about money.
+_DOLLAR_RE = re.compile(r"(?<![\\$\w])\$(?![\s$\d])(?:\\.|[^\\$\n])+(?<!\s)\$(?![\w$])")
+_DOUBLE_LINE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\|")
 
 
 def math_to_dollars(segment: str) -> str:

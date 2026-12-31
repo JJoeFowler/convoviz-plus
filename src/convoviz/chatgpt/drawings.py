@@ -523,10 +523,11 @@ _CSS_SIZE_RE = re.compile(r"(?<![\w-])(?:r|rx|ry|width|height)\s*:([^;}]*)", re.
 _PATH_PART_RE = re.compile(r"([MLHVCSQTAZ])([^MLHVCSQTAZ]*)", re.IGNORECASE)
 _SIGNED_NUMBER_RE = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", re.IGNORECASE)
 # The seven numbers of an arc. The fourth and the fifth are 0 or 1, and icons often have no
-# space after them.
+# space after them. Each number takes all the digits it can, as the rules of SVG say. So there
+# is one way to read a long row of digits, not one for every place where it could be split.
+_ARC_NUMBER = r"([+-]?(?:\d++(?:\.\d*+)?+|\.\d++)(?:e[+-]?\d++)?+)"
 _ARC_RE = re.compile(
-    r"[\s,]*+".join([rf"({_SIGNED_NUMBER_RE.pattern})"] * 3 + ["([01])"] * 2)
-    + rf"[\s,]*+({_SIGNED_NUMBER_RE.pattern})[\s,]*+({_SIGNED_NUMBER_RE.pattern})",
+    r"[\s,]*+" + r"[\s,]*+".join([_ARC_NUMBER] * 3 + ["([01])"] * 2 + [_ARC_NUMBER] * 2),
     re.IGNORECASE,
 )
 # How many numbers each command of a path takes at a time.
@@ -547,7 +548,7 @@ class _Dashes:
         styles = [css]
         dashes: list[str] = []
         for element in root.iter():
-            self.size = max(self.size, *_numbers(element.get("viewBox", "0")))
+            self.size = max([self.size, *_numbers(element.get("viewBox", ""))])
             styles.append(element.get("style", ""))
             dashes.append(element.get("stroke-dasharray", ""))
             if element.get("attributeName", "").strip(_SPACES) == "stroke-dasharray":
@@ -596,8 +597,21 @@ class _Dashes:
         return max(map(self._length, values), default=0)
 
 
+def _arc_numbers(text: str) -> list[float] | None:
+    """The numbers of the arcs in ``text``, or None if it has anything else."""
+    numbers: list[float] = []
+    position = 0
+    while match := _ARC_RE.match(text, position):
+        numbers += map(float, match.groups())
+        position = match.end()
+    return None if text[position:].strip(" \t\r\n\f,") else numbers
+
+
 def _path_length(path: str) -> float:
-    """At least the length of a path: a curve is never longer than the way by its handles."""
+    """At least the length of a path: a curve is never longer than the way by its handles.
+
+    It has no end if an arc in it can't be read.
+    """
     length = x = y = start_x = start_y = 0.0
     for command, text in _PATH_PART_RE.findall(path):
         kind = command.upper()
@@ -605,8 +619,13 @@ def _path_length(path: str) -> float:
             length += abs(x - start_x) + abs(y - start_y)
             x, y = start_x, start_y
             continue
-        apart = _ARC_RE.sub(r" \1 \2 \3 \4 \5 \6 \7 ", text) if kind == "A" else text
-        numbers = [float(number) for number in _SIGNED_NUMBER_RE.findall(apart)]
+        if kind == "A":
+            arcs = _arc_numbers(text)
+            if arcs is None:
+                return math.inf
+            numbers = arcs
+        else:
+            numbers = [float(number) for number in _SIGNED_NUMBER_RE.findall(text)]
         takes = _TAKES[kind]
         for index in range(0, len(numbers) - takes + 1, takes):
             some = numbers[index : index + takes]

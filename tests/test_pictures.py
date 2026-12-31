@@ -499,6 +499,7 @@ def test_pictures_are_not_all_in_memory_at_once(tmp_path: Path) -> None:
 
 TERRIERS = "The first paragraph is about small terriers and it is long enough."
 MASTIFFS = "The second paragraph is about large mastiffs and it is long enough."
+A_PDF = {"id": "file-1", "name": "a.pdf", "mime_type": "application/pdf"}
 
 
 def _dogs(*replies: str, branches: bool = False) -> ConversationBuilder:
@@ -897,12 +898,13 @@ def test_a_reply_to_another_prompt_is_another_reply(tmp_path: Path, ours: str, s
         "⚠️ a.pdf — could not download: 404",
         "a.pdf",
         "a.pdf (text only)",
+        "[a (2).pdf](files/a%20%282%29.pdf)",
     ],
 )
 def test_the_files_of_a_prompt_are_not_part_of_it(tmp_path: Path, item: str) -> None:
     builder = ConversationBuilder(conversation_id=CHAT)
-    attachment = {"id": "file-1", "name": "a.pdf", "mime_type": "application/pdf"}
-    builder.user("dogs", metadata={"attachments": [attachment]})
+    file = A_PDF | {"name": "a [b].pdf"} if "b" in item else A_PDF
+    builder.user("dogs", metadata={"attachments": [file]})
     builder.assistant(f'{TERRIERS}\n\n<AsyncImage query="A"/>')
     prompt = f"dogs\n\n**Files:**\n- {item}"
     chats = _chat_with(tmp_path / "chats", f"{TERRIERS}\n\n{_image(1)}", prompt)
@@ -932,7 +934,7 @@ def test_a_list_at_the_end_of_a_reply_is_part_of_it(tmp_path: Path) -> None:
 def test_a_long_saved_reply_is_read_quickly(text: str) -> None:
     start = time.perf_counter()
     pictures_module._saved_parts(text)
-    pictures_module._saved_prompt(text, frozenset())
+    pictures_module._saved_prompt(text)
     assert time.perf_counter() - start < 10
 
 
@@ -954,6 +956,11 @@ def _group_in(tmp_path: Path, before: str, after: str) -> list[str]:
         ("dogs", "dogs  \n", True),
         ("dogs", "Dogs!", False),
         ("dogs", "dogs\n\n**Files:**\n- [a.pdf](files/a.pdf)", True),
+        ("dogs", "dogs\n\n**Files:**\n- a.pdf\n- b.pdf", False),
+        ("dogs", "dogs\n\n**Files:**\n- [b.pdf](files/b.pdf)", False),
+        ("dogs", "dogs\n\n**Files:**\n- ![[files/b.png]]", False),
+        ("dogs", "dogs\n\n**Files:**\n- ⚠️ b.pdf — could not download: 404", False),
+        ("dogs", "dogs\n\n**Files:**\n- [a.pdf](files/a.pdf)\n- [b.pdf](files/b.pdf)", False),
         ("dogs, a husky", "dogs", False),
         ("dogs", "dogs, a husky", False),
         ("dogs", "", False),
@@ -963,7 +970,7 @@ def test_a_picture_needs_the_same_prompt(
     tmp_path: Path, ours: str, saved: str, *, is_same: bool
 ) -> None:
     builder = ConversationBuilder(conversation_id=CHAT)
-    builder.user(ours)
+    builder.user(ours, metadata={"attachments": [A_PDF]})
     builder.assistant(f'{TERRIERS}\n\n<AsyncImage query="A"/>')
     chats = _chat_with(tmp_path / "chats", f"{TERRIERS}\n\n{_image(1)}")
     text = (chats / "Chat.md").read_text(encoding="utf-8").replace("\ndogs\n", f"\n{saved}\n")
@@ -1056,3 +1063,50 @@ def test_a_large_saved_picture_is_never_whole_in_memory(
         out, _ = _run(tmp_path, builder, saved_chats=chats, layout=layout)
     monkeypatch.undo()
     assert [p.read_bytes() for p in _saved(out)] == [JPG + b"1"]
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_a_list_that_the_user_typed_is_part_of_the_prompt(tmp_path: Path, *, typed: bool) -> None:
+    # The file came with another prompt, or the prompt with the list is in the export too.
+    listed = "dogs\n\n**Options:**\n- a.pdf"
+    file = {"attachments": [A_PDF]}
+    builder = ConversationBuilder(conversation_id=CHAT)
+    builder.user("dogs", metadata=file if typed else {})
+    builder.assistant(f'{TERRIERS}\n\n<AsyncImage query="A"/>')
+    builder.user(listed if typed else "Read this.", metadata=file)
+    builder.assistant("Done.")
+    chats = _chat_with(tmp_path / "chats", f"{TERRIERS}\n\n{_image(1)}", listed)
+    out, _ = _run(tmp_path, builder, saved_chats=chats)
+    assert _saved(out) == []
+
+
+def test_a_picture_stays_on_its_side_of_words_that_one_version_may_lack(tmp_path: Path) -> None:
+    drawing = '<svg viewBox="0 0 9 9"><g/></svg>\n<caption>A husky in the snow</caption>'
+    builder = _dogs(f'{TERRIERS}\n\n<AsyncImage query="A"/>\n\n{drawing}\n\n{MASTIFFS}')
+    caption = "A husky in the snow"
+    same = f"{TERRIERS}\n\n{_image(1)}\n\n{caption}\n\n{MASTIFFS}"
+    assert _shown(tmp_path / "same", builder, same) == {"A": "1"}
+    other_side = f"{TERRIERS}\n\n{caption}\n\n{_image(1)}\n\n{MASTIFFS}"
+    assert _shown(tmp_path / "other", builder, other_side) == {}
+    without = f"{TERRIERS}\n\n{_image(1)}\n\n{MASTIFFS}"
+    assert _shown(tmp_path / "without", builder, without) == {"A": "1"}
+
+
+@pytest.mark.parametrize(
+    ("before", "is_inside"),
+    [
+        ("- Dogs\n  ", True),
+        ("- Dogs\n\n  ", True),
+        ("- Pets\n  - Dogs\n  ", True),
+        ("1. Dogs\n   and more\n   ", True),
+        ("1. Dogs\n ", False),
+        ("- Dogs\n\nOther words\n  ", False),
+        ("Dogs\n  ", False),
+    ],
+)
+def test_pictures_below_the_words_of_an_item_stay_in_it(
+    tmp_path: Path, before: str, *, is_inside: bool
+) -> None:
+    lines = _group_in(tmp_path, before, "\n- Cats")
+    indent = before.rpartition("\n")[2] if is_inside else ""
+    assert [line.partition("!")[0] for line in lines] == [indent, indent]

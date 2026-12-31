@@ -52,7 +52,7 @@ versions follow [SemVer](https://semver.org).
 - A document from ChatGPT's canvas, or another file beside a note, whose name changed only
   in its case is kept and updated. On Windows and macOS it was deleted.
 - A project no longer takes over the note and files of another one with the same name that
-  the new export doesn't have.
+  the new export doesn't have. Its documents are kept even if you removed its note.
 
 ## 2.0.1 — 2026-11
 

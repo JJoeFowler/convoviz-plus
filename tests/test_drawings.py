@@ -524,3 +524,28 @@ def test_the_note_shows_the_saved_drawing(tmp_path: Path) -> None:
     assert all((note.parent / "drawings" / name).is_file() for name in saved)
     assert text.count("*Two dots*") == 2
     assert "<svg" not in text
+
+
+@pytest.mark.parametrize("size", ["", "none", "0 0", "-1 -1 nan 9"])
+def test_a_drawing_without_a_real_size_does_not_cost_the_reply(size: str) -> None:
+    drawing = f'<svg viewBox="{size}"><rect width="3" height="3"/></svg>'
+    before, block, after = split_drawings(f"Look.\n\n{drawing}\n\nBye.")
+    assert isinstance(before, str)
+    assert isinstance(after, str)
+    assert (before.strip(), after.strip()) == ("Look.", "Bye.")
+    assert isinstance(block, DrawingBlock)
+    assert block.source == drawing
+
+
+@pytest.mark.parametrize("arc", ["9" * 200_000, "1 " * 100_000, "1.1" * 60_000, "5 5 0 2 1 9 9"])
+def test_a_broken_arc_is_read_quickly(arc: str) -> None:
+    start = time.perf_counter()
+    assert _svg(f'<path stroke-dasharray="4" d="M0 0 A{arc}"/>') is None
+    assert time.perf_counter() - start < 5
+
+
+@pytest.mark.parametrize(
+    "arcs", ["5 5 0 0 1 9 9", "5,5,0,01 9,9", "5 5 0 019-9", ".5.5 0 11.5.5 5 5 0 0 1 9 9 "]
+)
+def test_an_arc_without_all_its_spaces_is_read(arcs: str) -> None:
+    assert _svg(f'<path stroke-dasharray="4" d="M0 0 a{arcs}z"/>') is not None

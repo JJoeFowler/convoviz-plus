@@ -605,3 +605,25 @@ def test_many_code_spans_are_read_quickly() -> None:
     start = time.perf_counter()
     split_layout("<text>a</text> " + "`x` " * 100_000)
     assert time.perf_counter() - start < 2
+
+
+@pytest.mark.parametrize(
+    ("cell", "shown"),
+    [
+        (r"$\|x\| + |y|$", r"$\Vert x\Vert  + \|y\|$"),
+        (r"$$\|x\|$$", r"$$\Vert x\Vert $$"),
+        (r"$$ \|x\| $$", r"$$ \Vert x\Vert  $$"),
+        (r"\[\|x\|\]", r"$$\Vert x\Vert $$"),
+        (r"\(a \\| b\)", r"$a \\\| b$"),
+        (r"`$\|x\|$`", r"`$\\|x\\|$`"),
+    ],
+)
+def test_every_kind_of_math_in_a_table_keeps_its_lines(cell: str, shown: str) -> None:
+    row = f"<table-cell>{cell}</table-cell><table-cell>b</table-cell>"
+    assert f"| {shown} | b |" in _note(f"<table><table-row>{row}</table-row></table>")
+
+
+@pytest.mark.parametrize("cell", [r"$5 \| $6", r"US$5 \| C$", r"$2\|x\|$"])
+def test_money_in_a_table_is_no_math(cell: str) -> None:
+    row = f"<table-cell>{cell}</table-cell><table-cell>b</table-cell>"
+    assert "Vert" not in _note(f"<table><table-row>{row}</table-row></table>")
