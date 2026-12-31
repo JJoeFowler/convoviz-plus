@@ -120,7 +120,11 @@ and Nexus, med confidence):
 - `metadata.model_dil_v2.fallbackMarkdown`: interactive replies keep widget
   markup (`<box>`, `DIL.useState(…)`) in `parts` and their Markdown version
   here, with `<escape>x</escape>` around literal characters. The Markdown is
-  used.
+  used. It usually leaves out the reply's drawings: `<svg>` in the markup,
+  written as JSX with Svelte-style blocks (`{#each [1,2] as x}`, `cx={x}`) and
+  often followed by a `<caption>`
+  ([ai-chat-exporter](https://github.com/nikolaylosev/ai-chat-exporter/blob/main/docs/platforms-chatgpt.md),
+  Dec 15). convoviz puts each one back after the paragraph that came before it.
 - `metadata.reasoning_title` names reasoning steps, and `finished_duration_sec`
   sits on `reasoning_recap`. Neither is used: the recap text already says
   "Thought for 12s".

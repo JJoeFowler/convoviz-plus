@@ -27,6 +27,7 @@ classifiers = [
 ]
 dependencies = [
     "cyclopts>=5.3.2",
+    "genui-svg-render>=1.0.0",
     "orjson>=3.13.0",
     "platformdirs>=4.13.6",
     "rich>=15.0.0",

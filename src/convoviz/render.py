@@ -7,6 +7,7 @@ collapsible parts use ``<details>`` rather than Obsidian-only callouts.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 from collections import Counter
@@ -36,6 +37,7 @@ from convoviz.model import (
     AttachmentBlock,
     CodeBlock,
     DocumentBlock,
+    DrawingBlock,
     FileTextBlock,
     Message,
     NoticeBlock,
@@ -45,7 +47,7 @@ from convoviz.model import (
     Source,
     TextBlock,
 )
-from convoviz.tree import Fork, Thread, linearize
+from convoviz.tree import Fork, Thread, all_messages, linearize
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -99,13 +101,14 @@ def render_conversation(
     """The complete note: properties, title, turns, footnotes.
 
     ``link`` turns a path relative to the archive root into a link from the
-    note; without it, Canvas documents aren't linked to their saved files.
+    note; without it, Canvas documents and drawings aren't linked to their saved files.
     """
     thread = linearize(conversation, include_forks=options.branches == "all")
     canvases = (
         {block: link(path) for path, block in document_files(conversation).items()} if link else {}
     )
-    renderer = _Renderer(options, options.assistant_for(conversation), resolve, canvases)
+    drawings = {block: path for path, block in drawing_files(conversation).items()} if link else {}
+    renderer = _Renderer(options, options.assistant_for(conversation), resolve, canvases, drawings)
     body = renderer.thread(thread, nested=False)
     parts = [
         frontmatter(conversation, thread, options),
@@ -258,11 +261,13 @@ class _Renderer:
         assistant: str,
         resolve: Callable[[Attachment], str | None],
         canvases: dict[DocumentBlock, str] | None = None,
+        drawings: dict[DrawingBlock, str] | None = None,
     ) -> None:
         self.options = options
         self.assistant = assistant
         self.resolve = resolve
         self.canvases = canvases or {}
+        self.drawings = drawings or {}
         self.footnotes: list[Source] = []
         self._footnote_ids: dict[tuple[str | None, str | None], int] = {}
 
@@ -354,6 +359,8 @@ class _Renderer:
                 return self.file_text(block)
             case DocumentBlock():
                 return self.document(block)
+            case DrawingBlock():
+                return self.drawing(block)
             case NoticeBlock():
                 return f"*{escape_inline(block.text)}*"
         return ""
@@ -450,6 +457,15 @@ class _Renderer:
             name = escape_inline(saved.rsplit("/", 1)[-1])
             body += f"\n\n*Final version saved as [{name}]({_link_target(saved)}).*"
         return _details(f"🗎 {label}{version}", body, open_=True)
+
+    def drawing(self, block: DrawingBlock) -> str:
+        """The drawing as a picture with its caption, or folded source without one."""
+        caption = escape_inline(block.caption)
+        if saved := self.drawings.get(block):
+            picture = f"![{caption or 'Drawing'}]({_link_target(saved)})"
+            return f"{picture}\n\n*{caption}*" if caption else picture
+        label = f"Drawing: {block.caption}" if block.caption else "Drawing"
+        return _details(label, _fenced(block.source, "svg"))
 
 
 # Code-fence languages of attached files whose text is shown.
@@ -549,6 +565,30 @@ def document_files(conversation: Conversation) -> dict[str, DocumentBlock]:
         if block.kind == "File":
             ext = PurePosixPath(title).suffix or ext
         files[f"{folder}/{stem} ({suffix}){ext}"] = block
+    return files
+
+
+DRAWINGS_DIR = "drawings"
+
+
+def drawing_files(conversation: Conversation) -> dict[str, DrawingBlock]:
+    """Every drawing that can be saved as a picture, on any branch, by file path.
+
+    The path starts at the note's own folder. VS Code's preview, for one, shows no
+    picture from outside that folder when a note is opened by itself.
+
+    Named by its caption, the conversation id and a hash of both the drawing and its
+    caption, so that names are stable across runs and no two collide.
+    """
+    suffix = conversation.id.replace("-", "")[:8]
+    files: dict[str, DrawingBlock] = {}
+    for message in all_messages(conversation):
+        for block in message.blocks:
+            if isinstance(block, DrawingBlock) and block.svg is not None:
+                stem = safe_stem(block.caption, fallback="Drawing", max_bytes=80)
+                content = f"{block.source}\0{block.caption}".encode("utf-8", "replace")
+                digest = hashlib.sha256(content).hexdigest()[:8]
+                files[f"{DRAWINGS_DIR}/{stem} ({suffix}-{digest}).svg"] = block
     return files
 
 

@@ -126,6 +126,18 @@ class DocumentBlock:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingBlock:
+    """A drawing the assistant made inside its reply.
+
+    ``svg`` is None when it can't be saved as a picture: ``source`` is shown instead.
+    """
+
+    source: str
+    svg: str | None
+    caption: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class NoticeBlock:
     """A short status line (memory updated, tool error...)."""
 
@@ -141,6 +153,7 @@ Block = (
     | AttachmentBlock
     | FileTextBlock
     | DocumentBlock
+    | DrawingBlock
     | NoticeBlock
 )
 

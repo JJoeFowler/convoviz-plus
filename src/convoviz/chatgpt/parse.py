@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import orjson
 
 from convoviz.chatgpt.citations import render_text
+from convoviz.chatgpt.drawings import add_missing_drawings, split_drawings
 from convoviz.chatgpt.textfix import Directive, clean_assistant_text, split_directives
 from convoviz.model import (
     Attachment,
@@ -24,6 +25,7 @@ from convoviz.model import (
     CodeBlock,
     Conversation,
     DocumentBlock,
+    DrawingBlock,
     Message,
     Node,
     NoticeBlock,
@@ -278,7 +280,9 @@ def _interactive_fallback(
         return content
     ctx.diagnostics.count("interactive_replies")
     # ``<escape>`` wraps a literal character, such as ``<`` in inline code.
-    return {**content, "parts": [_ESCAPE_RE.sub(r"\1", fallback)]}
+    text = _ESCAPE_RE.sub(r"\1", fallback)
+    # The Markdown version usually leaves the reply's drawings out.
+    return {**content, "parts": [add_missing_drawings(_join_parts(content.get("parts")), text)]}
 
 
 def _content_blocks(
@@ -329,8 +333,14 @@ def _parts(
                 if isinstance(piece, Directive):
                     content = clean_assistant_text(strip_citations(piece.body))
                     blocks.append(DocumentBlock(piece.title, content, kind=piece.label))
-                elif piece.strip():
-                    blocks.append(TextBlock(clean_assistant_text(piece), block.sources))
+                    continue
+                for part in split_drawings(piece):
+                    if isinstance(part, DrawingBlock):
+                        kind = "drawings" if part.svg is not None else "drawings_kept_as_source"
+                        ctx.diagnostics.count(kind)
+                        blocks.append(part)
+                    elif part.strip():
+                        blocks.append(TextBlock(clean_assistant_text(part), block.sources))
         else:
             blocks.append(TextBlock(text))
 

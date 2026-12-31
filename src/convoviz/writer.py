@@ -5,6 +5,7 @@ Layout::
     <output>/
       conversations/2026/2026-03-14 Title.md   (layout "month": conversations/2026/03/…)
                                                (date and title joined by ``name_separator``)
+      conversations/2026/drawings/…   ChatGPT's drawings, beside the notes that show them
       attachments/…
       canvas/Title (1a2b3c4d).py   the final version of each ChatGPT Canvas document
       artifacts/Title (1a2b3c4d).html   … and of each Claude artifact or file
@@ -47,7 +48,7 @@ import tempfile
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Literal
 from unicodedata import normalize
 from urllib.parse import quote
@@ -64,6 +65,7 @@ from convoviz.render import (
     MEMORY_PAGE,
     PROJECTS_DIR,
     document_files,
+    drawing_files,
     local_time,
     project_doc_paths,
     project_paths,
@@ -400,6 +402,10 @@ class Writer:
         owner = f"conversation:{conversation.id}"
         for path, document in document_files(conversation).items():
             self._write_managed(path, (document.content.rstrip("\n") + "\n").encode(), owner)
+        for path, drawing in drawing_files(conversation).items():
+            if drawing.svg is not None:
+                beside = (PurePosixPath(rel).parent / path).as_posix()
+                self._write_managed(beside, (drawing.svg + "\n").encode(), owner)
         self._owners_done.add(owner)
         data = note.text.encode()
         digest = _sha(data)

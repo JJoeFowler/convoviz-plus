@@ -16,6 +16,12 @@ versions follow [SemVer](https://semver.org).
   apart from titles that already start with one. The default stays a single space.
   It takes up to 16 bytes, and one that is too long or can't go in a file name stops
   the run before anything is written.
+- Drawings in ChatGPT's interactive replies, which were left out, are saved as SVG
+  pictures in a `drawings` folder beside the note and shown where they were, with their
+  captions. One that can't be converted, or that could run a script or load something
+  when opened, is kept as its source in a folded block. This adds a dependency,
+  [genui-svg-render](https://github.com/JJoeFowler/genui-svg-render), which has none of
+  its own.
 
 ### Fixed
 
