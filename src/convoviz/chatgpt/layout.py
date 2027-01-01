@@ -41,6 +41,7 @@ from convoviz.chatgpt.literals import (
 from convoviz.chatgpt.textfix import Directive, draft_label
 from convoviz.markdown import (
     LIST_MARKS_RE,
+    continues_paragraph,
     escape_words,
     fence_for,
     is_in_table,
@@ -204,8 +205,9 @@ def _is_below_item(out: list[str], line: str) -> bool:
         line: The current line, which counts only if it has nothing but spaces.
 
     Returns:
-        True if such an item is found. The search goes up line by line. It ends at text at
-        the left edge, which closes every list, or after ``_LONGEST_ITEM`` characters.
+        True if such an item is found. The search goes up line by line. It ends after
+        ``_LONGEST_ITEM`` characters, or at text at the left edge, which closes every list.
+        Only text that goes on with the paragraph above it closes none, and is passed.
     """
     column = len(line.expandtabs(4))
     if line.strip() or not column:
@@ -218,14 +220,21 @@ def _is_below_item(out: list[str], line: str) -> bool:
         if length > _LONGEST_ITEM:
             break
     # The last piece of the split is the line itself.
-    for above in reversed("".join(reversed(pieces)).split("\n")[:-1]):
+    lines = "".join(reversed(pieces)).split("\n")[:-1]
+    for number in range(len(lines) - 1, -1, -1):
+        above = lines[number]
         if not above.strip():
             continue
+        # The current line has no ">", so it is in no quote, and only the marks before the
+        # first one can be of an item that it belongs to.
         marks = LIST_MARKS_RE.match(above)
-        if marks and marks[0].strip():
-            if column >= len(marks[0].expandtabs(4)):
+        item = marks[0].partition(">")[0] if marks else ""
+        if item.strip():
+            if column >= len(item.expandtabs(4)):
                 return True
-        elif not above[0].isspace():
+        elif not above[0].isspace() and not (
+            number and continues_paragraph(above, lines[number - 1])
+        ):
             return False
     return False
 
@@ -795,15 +804,17 @@ class _Writer:
         if name in _LISTS:
             return self._list(node)
         if name in _WIDGETS:
-            # A map or the like can't be shown, so its title is named, or else the places on
-            # it.
+            # A map or the like can't be shown, so its title and the places on it are named.
             points = json_or_none(attributes.get("points", ""))
             names = (
                 [as_str(as_dict(p).get("name")) for p in points]
                 if (isinstance(points, list))
                 else []
             )
-            words = attributes.get("title") or ", ".join(n for n in names if n)
+            title = attributes.get("title", "")
+            # A map of one place can have its name as the title.
+            places = ", ".join(n for n in names if n and n != title)
+            words = ", showing ".join(filter(None, [title, places]))
             note = f"*(A {_WIDGETS[name]} was here{': ' if words else ''}{escape_words(words)}.)*"
             return "\n\n".join(filter(None, [note, self._children(node).strip()]))
         if name == "divider":
@@ -1112,8 +1123,8 @@ class _Writer:
     def _cell(self, node: _Node) -> str:
         """Write a cell on one line, as a table needs it.
 
-        Code and drawings need more, so they go below the table, and the cell says so. Line
-        breaks become ``<br>``.
+        Code, drawings and drafts need more, so they go below the table, and the cell says
+        which of them is there. Line breaks become ``<br>``.
 
         Args:
             node: The cell.
@@ -1129,8 +1140,10 @@ class _Writer:
             """
             if self.below is not None:
                 self.below.append(match[0])
-            is_code = isinstance(self.pieces.held[int(match[1])].piece, str)
-            return "*(code below)*" if is_code else "*(drawing below)*"
+            piece = self.pieces.held[int(match[1])].piece
+            if isinstance(piece, str):
+                return "*(code below)*"
+            return "*(draft below)*" if isinstance(piece, Directive) else "*(drawing below)*"
 
         text = HELD_RE.sub(moved, self._children(node))
         lines = [line.strip() for line in text.split("\n") if line.strip()]

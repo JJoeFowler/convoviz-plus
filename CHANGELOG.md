@@ -36,6 +36,7 @@ versions follow [SemVer](https://semver.org).
   browser extension AI Chat Exporter, if the whole reply is the same there. They are
   saved in a `web-pictures` folder beside the note, and kept when the address stops
   working or a later export no longer has them.
+- A map with a title is named with the places on it as well, and not by its title alone.
 
 ### Fixed
 
@@ -53,6 +54,16 @@ versions follow [SemVer](https://semver.org).
   in its case is kept and updated. On Windows and macOS it was deleted.
 - A project no longer takes over the note and files of another one with the same name that
   the new export doesn't have. Its documents are kept even if you removed its note.
+- ChatGPT's tracking mark (`utm_source=chatgpt.com`) is also removed from links that lead to
+  a certain place on a page, such as `https://example.com/?utm_source=chatgpt.com#prices`.
+- A footnote is no longer missing when the export has an empty entry before the page that it
+  means.
+- A web picture whose page has no web address is no longer left out. It is linked by its own
+  address.
+- A ChatGPT message with both old and new source marks keeps all its words, and each footnote
+  is where it belongs.
+- Two words are no longer joined when the export has a source for a space that isn't at the
+  place it names.
 
 ## 2.0.1 — 2026-11
 

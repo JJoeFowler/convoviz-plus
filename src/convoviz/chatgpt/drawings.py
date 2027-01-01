@@ -705,8 +705,9 @@ _FILTERS_RE = re.compile(
 _LAYER_COST = 10
 _LAYER_RE = re.compile(r"(?<![\w-])(?:opacity|mask|clip-path|isolation)\b", re.IGNORECASE)
 _BLEND_RE = re.compile(r"\bmix-blend-mode\b", re.IGNORECASE)
-# The steps of a filter whose own work grows with a number it is given.
-_OCTAVES_RE = re.compile(r"\s*(\d+)\s*")
+# How often a texture is computed anew. SVG allows a plus sign and zeros before the number,
+# which are left out of group 1. ``*+`` doesn't step back, so a long value is read only once.
+_OCTAVES_RE = re.compile(r"\s*+\+?0*+(\d*+)\s*+")
 # This many points of a line, or letters, take a browser as long as one shape.
 # Lines with very many points that are copied again and again took a browser half a minute,
 # although they are few shapes.
@@ -780,7 +781,7 @@ def _filter_cost(used: ET.Element) -> int:
         if step.tag == f"{_SVG}feTurbulence":
             # Nine digits are more than enough to refuse it, and keep the number small.
             octaves = _OCTAVES_RE.fullmatch(step.get("numOctaves", ""))
-            cost += _BLUR_COST * int(octaves[1][:9]) if octaves else 0
+            cost += _BLUR_COST * int(octaves[1][:9] or 0) if octaves else 0
         elif step.tag == f"{_SVG}feConvolveMatrix":
             # It reads a neighbor of every pixel for each number of its matrix. Ten of them
             # count as one more blur.
@@ -815,13 +816,26 @@ _ARC_RE = re.compile(
 _TAKES = {"M": 2, "L": 2, "T": 2, "H": 1, "V": 1, "S": 4, "Q": 4, "C": 6, "A": 7}
 # At the most how long an outline is, for each of the lengths that describe it.
 _AROUND = {"width": 2, "height": 2, "r": 7, "rx": 4, "ry": 4}
-# The shapes whose dashes are counted. Text can be dashed as well, and is not counted.
+# The shapes whose dashes are counted by their own size, and the elements whose letters can be
+# dashed.
 _LINES = tuple(
     _SVG + name for name in ("path", "line", "rect", "circle", "ellipse", "polyline", "polygon")
 )
+_TEXTS = tuple(_SVG + name for name in ("text", "tspan", "textPath", "a"))
+# Which curve takes its first handle from which ones before it.
+_MIRRORS = {"S": "CS", "T": "QT"}
 # Units in pixels, rounded up, for letters of the usual size. Any other unit counts as one
 # pixel.
 _PIXELS = {"in": 96, "cm": 38, "mm": 4, "pt": 2, "pc": 16, "em": 16, "rem": 16}
+# The size of letters that a style asks for. Group 1 is there if it is only the size, and not
+# the short form, which can have other numbers in it.
+_CSS_FONT_RE = re.compile(r"(?<![\w-])font(-size)?\s*:([^;}]*)", re.IGNORECASE)
+# The size of letters if nothing says it, in pixels.
+_USUAL_LETTER = 16
+# How long the outline of a letter is, compared with its size. In four common fonts, the
+# longest outline of an English letter or sign was 9 times the size, and the average 3 times.
+# A Chinese one can have up to 17 times.
+_LETTER_OUTLINE = 10
 
 
 class _Dashes:
@@ -831,20 +845,26 @@ class _Dashes:
     pattern in the drawing counts for all lines, because a line can inherit it and working
     that out needs a browser's rules.
 
+    The outlines of letters can be dashed too. They count only if a pattern could be meant
+    for them, as text beside a dashed line is usual and is filled, not dashed.
+
     Attributes:
         size: The largest number in any ``viewBox``, which stands for the size of the
             drawing where a length is in percent. 1,000 if there is none.
         shortest: The length of the shortest pattern, or 0 if nothing in the drawing is
             dashed.
         in_styles: The longest outline that sizes in styles could give any one shape.
+        letter: How long the outline of one letter is, at most. 0 if no text can be dashed.
     """
 
-    def __init__(self, root: ET.Element, css: str) -> None:
+    def __init__(self, root: ET.Element, css: str, rules: dict[str, str]) -> None:
         """Collect the dashes and sizes of the whole drawing.
 
         Args:
             root: The drawing.
             css: The text of all its style sheets.
+            rules: The same style sheets, sorted by ``_rules`` into the elements they are
+                for.
         """
         self.size = 0.0
         styles = [css]
@@ -860,6 +880,8 @@ class _Dashes:
                 for name in _ANIMATION_VALUES:
                     dashes += element.get(name, "").split(";")
         self.size = self.size or 1_000
+        # A comment can stand between the name of a property and its colon.
+        styles = [_COMMENT_RE.sub(" ", style) for style in styles]
         dashes += (value for style in styles for value in _DASHES_RE.findall(style))
         # A pattern is used as a whole: "5 0.01" repeats every 5.01, not every 0.01.
         lengths = [0.0 if "(" in value else self._length(value) for value in set(dashes) if value]
@@ -873,6 +895,74 @@ class _Dashes:
             # As if each size were the radius of a circle, whose outline is a little over 6
             # times that.
             self.in_styles = 7 * sum(map(self._length, sizes))
+        self.letter = 0.0
+        if self.shortest and self._reaches_text(root, rules):
+            self.letter = _LETTER_OUTLINE * self._largest_letter(root, styles)
+
+    @staticmethod
+    def _reaches_text(root: ET.Element, rules: dict[str, str]) -> bool:
+        """Tell whether any pattern of dashes could be for text.
+
+        A pattern on a line is for that line only, whether the line has it itself or a rule
+        such as ``.grid{stroke-dasharray:4}`` gives it to lines alone. One on anything else,
+        such as a group or a copy, is passed on to what is inside. One in an animation, or in
+        a rule that may be for any element, can be for text as well.
+
+        Args:
+            root: The drawing.
+            rules: What its style sheets say, by the elements it is for, as ``_rules``
+                sorts it.
+
+        Returns:
+            True if there is a pattern that isn't for lines only.
+        """
+        dashed = {key for key, said in rules.items() if _DASHES_RE.search(said)}
+        return _EVERY in dashed or any(
+            element.get("stroke-dasharray")
+            or _DASHES_RE.search(_COMMENT_RE.sub(" ", element.get("style", "")))
+            or element.get("attributeName", "").strip(_SPACES) == "stroke-dasharray"
+            or not dashed.isdisjoint(_keys_of(element))
+            for element in root.iter()
+            if element.tag not in _LINES
+        )
+
+    def _largest_letter(self, root: ET.Element, styles: list[str]) -> float:
+        """Find the largest size of letters that the drawing names anywhere.
+
+        It counts for all text, because working out which size a text inherits needs a
+        browser's rules. Sizes come from attributes, from animations and from styles, where
+        ``font`` can have one among other numbers: only a number with a unit is a size there,
+        since the others are a weight or the height of a line.
+
+        A size in percent or ``em`` is taken as a part of the usual size. So one inside
+        another, each larger than the one around it, is guessed too low.
+
+        Args:
+            root: The drawing.
+            styles: Every style sheet and every ``style`` in it.
+
+        Returns:
+            The size in pixels, at least the usual one. Infinite if one is computed, since it
+            can't be known here.
+        """
+        # Each value, and whether a number without a unit is a size in it.
+        values = [
+            (value, bool(size)) for style in styles for size, value in _CSS_FONT_RE.findall(style)
+        ]
+        for element in root.iter():
+            values.append((element.get("font-size", ""), True))
+            if element.get("attributeName", "").strip(_SPACES) == "font-size":
+                values += ((element.get(name, ""), True) for name in _ANIMATION_VALUES)
+
+        largest = float(_USUAL_LETTER)
+        for value, is_size in values:
+            if "(" in value:
+                return math.inf
+            for number, unit in _NUMBER_RE.findall(value):
+                if unit or is_size:
+                    scale = _USUAL_LETTER / 100 if unit == "%" else _PIXELS.get(unit.lower(), 1)
+                    largest = max(largest, float(number) * scale)
+        return largest
 
     def _length(self, value: str) -> float:
         """Add up all the lengths in a value.
@@ -898,11 +988,16 @@ class _Dashes:
 
         Returns:
             The estimate, at most a billion, which is also what an infinite length gives. 0
-            if nothing is dashed, or if it is neither one of ``_LINES`` nor an animation.
+            if nothing is dashed, or if it is none of ``_LINES`` and ``_TEXTS`` and no
+            animation. The letters of an element are only those directly in it.
         """
-        if not self.shortest or element.tag not in _LINES + _ANIMATIONS:
+        if not self.shortest or element.tag not in _LINES + _TEXTS + _ANIMATIONS:
             return 0
-        if own := element.get("pathLength"):
+        if element.tag in _TEXTS:
+            # Without letters it is 0, and not 0 times infinity, which is no number.
+            letters = _letters_shown(element)
+            length = letters * self.letter if letters else 0.0
+        elif own := element.get("pathLength"):
             length = self._length(own)  # the dashes are measured in parts of this
         elif element.tag in _ANIMATIONS:
             values = ";".join(element.get(name, "") for name in _ANIMATION_VALUES).split(";")
@@ -953,8 +1048,10 @@ def _path_length(path: str) -> float:
     """Estimate a path's length, rather too long than too short.
 
     A curve counts as the way along its handles, which is never shorter. A smooth curve
-    doesn't write its first handle, so its way counts three times, which is a guess that
-    many of them in a row can exceed. An arc is measured by its radii.
+    doesn't write its first handle: it is the last one of the curve before, mirrored at the
+    point where the two meet. So that is worked out, as such a curve can be long even if it
+    ends where it starts. After anything but a curve of the same kind there is nothing to
+    mirror, and the handle is the starting point. An arc is measured by its radii.
 
     Args:
         path: The ``d`` of a path.
@@ -964,9 +1061,13 @@ def _path_length(path: str) -> float:
         it, and it isn't known how long that is.
     """
     length = x = y = start_x = start_y = 0.0
+    # The last handle of the last curve, and the command before the current one.
+    handle_x = handle_y = 0.0
+    previous = "M"
     for command, text in _PATH_PART_RE.findall(path):
         kind = command.upper()
         if kind == "Z":
+            previous = kind
             length += abs(x - start_x) + abs(y - start_y)
             x, y = start_x, start_y
             continue
@@ -992,6 +1093,15 @@ def _path_length(path: str) -> float:
                 pairs = some[5:] if kind == "A" else some
                 pairs = zip(pairs[::2], pairs[1::2], strict=True)
                 steps = [(from_x + dx, from_y + dy) for dx, dy in pairs]
+
+            # The handle that a smooth curve doesn't write.
+            if kind in _MIRRORS:
+                mirrored = previous in _MIRRORS[kind]
+                steps.insert(0, (2 * x - handle_x, 2 * y - handle_y) if mirrored else (x, y))
+            if kind in "CSQT":
+                handle_x, handle_y = steps[-2]
+            previous = kind
+
             way = 0.0
             for next_x, next_y in steps:
                 way += math.hypot(next_x - x, next_y - y)
@@ -1000,9 +1110,7 @@ def _path_length(path: str) -> float:
             if kind == "M" and index == 0:
                 start_x, start_y = x, y
                 continue
-            if kind in "ST":
-                way *= 3  # the first handle isn't written: it mirrors the last one
-            elif kind == "A":
+            if kind == "A":
                 way = _arc_length(way, *map(abs, some[:2]), is_large=some[3] != 0)
             length += way
     return length
@@ -1108,6 +1216,19 @@ def _key(selector: str) -> str:
     return re.findall(r"[.#][\w-]+", match[2])[-1] if match[2] else match[1]
 
 
+def _keys_of(element: ET.Element) -> list[str]:
+    """List the keys under which ``_rules`` keeps what may be for an element.
+
+    Args:
+        element: Any element of the drawing.
+
+    Returns:
+        Its name, its id with a "#", and each of its classes once with a dot.
+    """
+    keys = [element.tag.removeprefix(_SVG), f"#{element.get('id', '')}"]
+    return keys + [f".{name}" for name in set(element.get("class", "").split())]
+
+
 def _drawn(root: ET.Element) -> int:
     """Estimate how many shapes a browser draws, counting every copy.
 
@@ -1158,8 +1279,8 @@ def _drawn(root: ET.Element) -> int:
         if element.tag == f"{_SVG}style":
             styles.append(element.text or "")
     rules = _rules(styles)
+    dashes = _Dashes(root, "\n".join(styles), rules)
     for_all = rules.pop(_EVERY, "")
-    dashes = _Dashes(root, "\n".join(styles))
 
     # An animation can stand apart from the line that it changes.
     animated: dict[ET.Element, int] = {}
@@ -1232,9 +1353,8 @@ def _drawn(root: ET.Element) -> int:
         own = 1 + (_points(element) + _letters_shown(element)) // _POINTS_PER_SHAPE
         own += dashes.of(element) // _DASHES_PER_SHAPE
 
-        keys = [element.tag.removeprefix(_SVG), f"#{element.get('id', '')}"]
-        keys += (f".{name}" for name in set(element.get("class", "").split()))
-        values = [*element.attrib.items(), *(("style", rules[key]) for key in keys if key in rules)]
+        said = (("style", rules[key]) for key in _keys_of(element) if key in rules)
+        values = [*element.attrib.items(), *said]
         is_group = len(element) > 0 or bool(is_copy and _link(element))
         if _is_layer([*values, ("style", for_all)], is_group=is_group):
             own += _LAYER_COST

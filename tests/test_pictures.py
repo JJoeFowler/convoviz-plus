@@ -26,11 +26,10 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 import pytest
-from factory import ConversationBuilder, write_export
+from factory import ConversationBuilder, render_text, write_export
 
 from convoviz import cli
 from convoviz import pictures as pictures_module
-from convoviz.chatgpt.citations import render_text
 from convoviz.config import ConfigError, load_config
 from convoviz.diagnostics import Diagnostics
 from convoviz.load import load_export

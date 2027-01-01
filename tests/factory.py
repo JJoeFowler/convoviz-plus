@@ -8,10 +8,39 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from convoviz.chatgpt.citations import resolve_citations
+from convoviz.chatgpt.literals import Pieces, expanded, take_pictures
+from convoviz.model import TextBlock
+
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from convoviz.diagnostics import Diagnostics
+
 BASE_TIME = 1_767_225_600.0  # 2026-01-01T00:00:00Z
+
+
+def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> TextBlock:
+    """Replace the citation markers of a reply in one step, for tests that look at nothing else.
+
+    The parser does more between the two halves of this: drafts, layout components and
+    drawings have to be read while the code is still set aside. Here the code goes back at
+    once, as the reply wrote it, and the marks around web pictures become positions.
+
+    Args:
+        text: The reply as the export has it, untouched: the positions in ``meta`` count
+            from its start.
+        meta: The message's ``metadata``, which says what the markers stand for.
+        diagnostics: Collects the kinds of references that are not known yet.
+
+    Returns:
+        The text with encoded references, the pages they stand for, and the web pictures
+        with their places in the text.
+    """
+    pieces = Pieces()
+    block = resolve_citations(text, meta, diagnostics, pieces)
+    text, pictures = take_pictures(expanded(block.text, pieces, as_source=True), pieces, "")
+    return TextBlock(text, block.sources, pictures)
 
 
 @dataclass

@@ -81,6 +81,10 @@ units, so convoviz checks that the slice equals `matched_text`, tries UTF-16,
 and finally searches for the literal text. Unresolved `cite` markers are looked
 up in `metadata.search_result_groups[].entries[].ref_id`. Older messages use
 `metadata.citations[]` (`start_ix`/`end_ix`) with `【11†source】` placeholders.
+Both kinds of positions count from the start of the untouched text, so convoviz
+applies them together. Where two overlap, `content_references` wins, unless it puts
+nothing there and the older one names a page. A `matched_text` of only spaces is
+never searched for.
 Leftover `citeturn0search1` residue is removed, but the word "cite" is never
 stripped. `utm_source=chatgpt.com` is removed from links.
 
