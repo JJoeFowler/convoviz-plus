@@ -16,7 +16,7 @@ from factory import ConversationBuilder, write_export
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from convoviz.chatgpt.drawings import add_missing_drawings, split_drawings
+from convoviz.chatgpt.drawings import _path_length, add_missing_drawings, split_drawings
 from convoviz.chatgpt.parse import parse_conversation
 from convoviz.diagnostics import Diagnostics
 from convoviz.load import load_export
@@ -694,7 +694,8 @@ def test_what_real_drawings_use_is_a_picture(inside: str) -> None:
 
 # Arrange: each has one cost many times over: large shapes, blurs, groups that are drawn
 # apart first, or dashes that are extremely short for the length of the line. Several hide
-# this in a style, a rule, an animation or in capital letters. The last line has no end.
+# this in a style, a rule, an animation or in capital letters. The last line but one has no
+# end, and the last one goes a long way and back a thousand times.
 @pytest.mark.parametrize(
     "inside",
     [
@@ -724,14 +725,16 @@ def test_what_real_drawings_use_is_a_picture(inside: str) -> None:
         '<path d="M0 500H1600" stroke-dasharray="calc(1px/999)"/>',
         '<g stroke-dasharray=".002"><circle r="100"/></g>',
         '<path d="M0 500H1600"><animate attributeName="stroke-dasharray" to=".002"/></path>',
+        '<path style="stroke-dasharray/**/:.002" d="M0 500H1600"/>',
         '<path stroke-dasharray="4" d="M1e999 0L1e999 0"/>',
+        '<path stroke-dasharray="4" d="M0 0Q1000 0 0 0' + "T0 0" * 1_000 + '"/>',
     ],
     ids=[
         *("blurs", "thick lines", "groups", "groups in a style", "shapes", "copies"),
         *("capital letters", "blending", "animation", "brightness", "class", "media rule"),
         *("a pattern in itself", "dashes", "dashes in a style", "long line", "counted line"),
         *("dashes from a rule", "computed dashes", "inherited dashes", "animated dashes"),
-        "endless line",
+        *("dashes behind a comment", "endless line", "smooth curves"),
     ],
 )
 def test_a_drawing_that_fills_the_screen_too_often_is_not_a_picture(inside: str) -> None:
@@ -842,3 +845,95 @@ def test_an_arc_without_all_its_spaces_is_read(arcs: str) -> None:
     # Act and Assert: with dashes, so that the length of the arc is really worked out, it is
     # a picture.
     assert _svg(f'<path stroke-dasharray="4" d="M0 0 a{arcs}z"/>') is not None
+
+
+# Arrange: lengths that can be worked out by hand. The handle of the first curve is 1,000 to
+# the right, so each smooth curve after it has one 1,000 to the left or right, and goes there
+# and back. After a line or a closed path there is nothing to mirror, and the curve is as long
+# as the straight way. In the last one, "S" mirrors the second of two handles.
+@pytest.mark.parametrize(
+    ("path", "length"),
+    [
+        ("M0 0Q1000 0 0 0T0 0T0 0", 6_000),
+        ("M0 0q1000 0 0 0t0 0 0 0", 6_000),
+        ("M0 0Q1000 0 0 0L0 0T30 40", 2_050),
+        ("M0 0Q1000 0 0 0ZT30 40", 2_050),
+        ("M0 0C0 0 1000 0 0 0S0 0 0 0", 4_000),
+    ],
+)
+def test_a_smooth_curve_is_as_long_as_its_mirrored_handle(path: str, length: int) -> None:
+    """A smooth curve can be long although it ends where it starts.
+
+    Its first handle isn't written, and the way was guessed from the points that are. For
+    ``T0 0`` that gave nothing at all, however long the curve was.
+    """
+    # Act and Assert
+    assert _path_length(path) == length
+
+
+# Arrange: a texture with a number that SVG allows, written in an unusual way: with a plus
+# sign, with more zeros than are looked at, or both with spaces around them.
+@pytest.mark.parametrize("octaves", ["500", "+500", "000000000500", " +0500 "])
+def test_every_way_to_write_a_number_of_octaves_counts(octaves: str) -> None:
+    """A texture is computed anew for each octave, so the number has to be understood.
+
+    One that wasn't counted as no extra work, and the drawing became a picture.
+    """
+    # Act and Assert: it stays source, and the same drawing with one octave is a picture, so
+    # it is the number that decides.
+    texture = '<filter id="f"><feTurbulence numOctaves="{}"/></filter><rect filter="url(#f)"/>'
+    assert _svg(texture.format(octaves)) is None
+    assert _svg(texture.format("+1")) is not None
+
+
+_WORDS = "Words that are dashed. "
+
+
+# Arrange: letters whose outlines have very many dashes. The pattern or the size comes from
+# each place that can set it: the text, a group, a copy, a style, a rule or an animation.
+@pytest.mark.parametrize(
+    "inside",
+    [
+        f'<text stroke-dasharray=".01">{_WORDS}</text>',
+        f'<g style="stroke-dasharray:.01"><text>A<tspan>{_WORDS}</tspan></text></g>',
+        f"<style>{{`text{{stroke-dasharray:.01}}`}}</style><text>{_WORDS}</text>",
+        f'<defs><text id="t">{_WORDS}</text></defs><use href="#t" stroke-dasharray=".01"/>',
+        f'<text>{_WORDS}<animate attributeName="stroke-dasharray" to=".01"/></text>',
+        f'<text stroke-dasharray="1" font-size="9999">{_WORDS}</text>',
+        f'<text stroke-dasharray="1" style="font:bold 9999px Arial">{_WORDS}</text>',
+        f'<text stroke-dasharray="1" style="font-size:calc(1px*9999)">{_WORDS}</text>',
+        f'<style>{{`.a{{stroke-dasharray:.01}}`}}</style><g class="a"><text>{_WORDS}</text></g>',
+    ],
+    ids=[
+        *("text", "group", "rule", "copy", "animation", "size", "short form", "computed size"),
+        "rule for a group",
+    ],
+)
+def test_dashed_text_is_counted(inside: str) -> None:
+    """A browser draws every dash of a letter's outline, as it does for a line.
+
+    Only lines were counted, so dashed text could take any time to show.
+    """
+    # Act and Assert: it stays source.
+    assert _svg(inside) is None
+
+
+# Arrange: much text beside a finely dotted line, which isn't dashed itself, with the pattern
+# on the line or in a rule that only lines have; dashed text of an ordinary kind; and a weight
+# of 900, which is no size.
+@pytest.mark.parametrize(
+    "inside",
+    [
+        '<path d="M0 0H300" stroke-dasharray="1 1"/>' + f"<text>{_WORDS}</text>" * 200,
+        "<style>{`.grid{stroke-dasharray:1 1}.big{font-size:40px}`}</style>"
+        '<path class="grid" d="M0 0H300"/>' + f"<text>{_WORDS}</text>" * 200,
+        f'<g stroke-dasharray="4 4"><text font-size="14">{_WORDS}</text></g>' * 20,
+        f'<text stroke-dasharray="4" style="font:900 12px/1.5 Arial">{_WORDS}</text>' * 20,
+        '<g stroke-dasharray="4 4" font-size="calc(1px)"><text/><path d="M0 0H9"/></g>',
+    ],
+    ids=["text beside a line", "rule for lines", "text in a group", "heavy letters", "no letters"],
+)
+def test_ordinary_text_beside_dashes_is_a_picture(inside: str) -> None:
+    """Counting dashed text must not refuse a drawing that only has both, text and dashes."""
+    # Act and Assert: it is a picture.
+    assert _svg(inside) is not None

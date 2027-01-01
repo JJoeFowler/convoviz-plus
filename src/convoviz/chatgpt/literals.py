@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, Any
 import orjson
 
 from convoviz.chatgpt.drawings import DrawingEnds
-from convoviz.markdown import LIST_MARKS_RE, fence_for, html_escaped
+from convoviz.markdown import LIST_MARKS_RE, continues_paragraph, fence_for, html_escaped
 from convoviz.model import DrawingBlock, PictureGroup
 
 if TYPE_CHECKING:
@@ -559,6 +559,15 @@ def _fence(text: str, match: re.Match[str], marks: list[tuple[int, int]] | None 
     Its end is a line with the same sign at least as often, as Markdown has it, and not
     indented by four or more characters more than its start. The code is not looked at.
 
+    In a quote, the block also ends where the quote does, which is at the first line with
+    fewer ">" than its start. Otherwise a block that is never closed would take the text
+    after the quote for code, and the next fence for its end. From there on, code and text
+    would be mixed up. Only if that line is itself the end of the block, without its ">", is
+    it still taken for that, because replies are written that way too.
+
+    A list isn't treated like this, although Markdown would end the block with the item:
+    replies often have code in an item that isn't indented, and it has to stay code.
+
     Args:
         text: The reply.
         match: A match of ``_LITERAL_RE`` for which ``_is_fence`` is true.
@@ -567,9 +576,22 @@ def _fence(text: str, match: re.Match[str], marks: list[tuple[int, int]] | None 
 
     Returns:
         The block. If the reply was cut off in it, the piece has an end that the source
-        lacks, so that what follows in the note isn't taken for code.
+        lacks, so that what follows in the note isn't taken for code. A block that ended
+        with its quote needs none.
     """
     fence = match["fence"]
+    # The first line that is no longer in the quote, if the block started in one.
+    depth = match["indent"].count(">")
+    outside = (
+        re.compile(rf"^(?!(?:[ \t]*+>){{{depth}}})", re.MULTILINE).search(text, match.end() + 1)
+        if depth
+        else None
+    )
+    # The end is looked for up to that line and no further. Otherwise many open blocks in
+    # quotes would each read the rest of the reply.
+    line_end = text.find("\n", outside.start()) if outside else -1
+    limit = line_end if line_end >= 0 else len(text)
+
     # One indented by four more is part of the code.
     deepest = len(match["indent"]) + 3
     closing = re.compile(
@@ -577,7 +599,12 @@ def _fence(text: str, match: re.Match[str], marks: list[tuple[int, int]] | None 
         # ``(?!)`` never matches, so without ``marks`` only spaces may follow.
         rf"(?:[ \t]*|(?P<marks>{'(?!)' if marks is None else _AFTER_CODE}))$",
         re.MULTILINE,
-    ).search(text, match.end())
+    ).search(text, match.end(), limit)
+    if outside and closing is None:
+        # The line break before that line belongs to the text.
+        code = text[match.start("fence") : outside.start() - 1]
+        return Held(code, code, len(match["indent"]), is_markdown=True)
+
     if marks is not None and closing and closing["marks"]:
         marks.append(closing.span("marks"))
     source = code = text[match.start("fence") : closing.end() if closing else len(text)]
@@ -611,7 +638,8 @@ def _indented_code(text: str) -> list[tuple[int, int]]:
     """Find the code that is only indented, by the rules of Markdown.
 
     Such a line starts with four spaces or a tab and comes after a blank line. In a list the
-    same spaces only mean that it belongs to an item. In a component they are the
+    same spaces only mean that it belongs to an item. A list ends at text at the left edge,
+    unless that goes on with the item's own paragraph. In a component the spaces are the
     component's own layout, so code counts only where none is open.
 
     It is a heuristic: which component is open is told by counting tags, line by line.
@@ -629,7 +657,9 @@ def _indented_code(text: str) -> list[tuple[int, int]]:
     offset = depth = 0
     after_blank = True
     in_list = in_code = False
-    for line in text.split("\n"):
+    above = line = ""
+    for following in text.split("\n"):
+        above, line = line, following
         start, offset = offset, offset + len(line) + 1
         if not line.strip():
             after_blank = True
@@ -648,8 +678,9 @@ def _indented_code(text: str) -> list[tuple[int, int]]:
             continue
         if _LIST_ITEM_RE.match(line):
             in_list = True
-        # Only text at the left edge ends a list. A blank line doesn't.
-        elif not line[0].isspace():
+        # Only text at the left edge ends a list. A blank line doesn't, and neither does a
+        # line that goes on with the words of an item.
+        elif not line[0].isspace() and not continues_paragraph(line, above):
             in_list = False
         for tag in _NESTING_RE.finditer(line):
             if tag["name"]:
@@ -978,8 +1009,8 @@ def attributes_of(source: str) -> dict[str, str]:
 
     Returns:
         The values by their names. An attribute without a value is there with an empty one,
-        and the last of two with the same name counts. If a brace is never closed, the value
-        is the rest of ``source`` without its last character.
+        and the last of two with the same name counts. If a brace is never closed, as in a
+        reply that was cut off, the value is the whole rest of ``source``.
     """
     found: dict[str, str] = {}
     position = 0
@@ -993,9 +1024,11 @@ def attributes_of(source: str) -> dict[str, str]:
             position = _string_end(source, start)
             value = source[start + 1 : position - 1]
         elif source.startswith("{", start):
-            # Without a closing brace, the value is the rest without its last character.
-            position = balanced(source, start) or len(source)
-            value = _string(source[start + 1 : position - 1].strip())
+            # Without a closing brace there is nothing to take off at the end, and every
+            # character belongs to the value.
+            closed = balanced(source, start)
+            position = closed or len(source)
+            value = _string(source[start + 1 : position - 1 if closed else position].strip())
         else:
             # A value without quotes ends at the next space.
             position = next(

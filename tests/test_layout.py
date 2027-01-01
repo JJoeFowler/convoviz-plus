@@ -15,7 +15,9 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from convoviz.chatgpt.layout import split_layout
+from convoviz.chatgpt.literals import attributes_of
 from convoviz.chatgpt.parse import parse_conversation
+from convoviz.chatgpt.textfix import Directive
 from convoviz.diagnostics import Diagnostics
 from convoviz.model import DocumentBlock, DrawingBlock, PagesBlock, ReasoningBlock, TextBlock
 from convoviz.render import RenderOptions, render_conversation
@@ -146,6 +148,16 @@ def _note(markup: str, metadata: dict | None = None) -> str:
             '<MapWidgetV2 points={[{"name":"Pier"},{"ref":"turn1business0"}]}/>',
             "*(A map was here: Pier.)*",
             id="map",
+        ),
+        pytest.param(
+            '<MapWidgetV3 title="Old [port]" points={[{"name":"Pier"},{"name":"Mill_1"}]}/>',
+            "*(A map was here: Old &#91;port&#93;, showing Pier, Mill\\_1.)*",
+            id="map-with-a-title",
+        ),
+        pytest.param(
+            '<MapWidgetV3 title="Pier" points={[{"name":"Pier"}]}/>',
+            "*(A map was here: Pier.)*",
+            id="map-of-one-place",
         ),
         pytest.param(
             "<math block value={String.raw`\\frac{1}{2}`}/>", "$$\\frac{1}{2}$$", id="math"
@@ -983,3 +995,116 @@ def test_money_in_a_table_is_no_math(cell: str) -> None:
     row = f"<table-cell>{cell}</table-cell><table-cell>b</table-cell>"
     # Act and Assert: nothing was put in place of the line.
     assert "Vert" not in _note(f"<table><table-row>{row}</table-row></table>")
+
+
+def test_a_cell_says_what_is_below_the_table() -> None:
+    """Code, a drawing and a draft all go below the table, and the cell names the right one.
+
+    A draft was announced as a drawing, so a reader would look for a picture.
+    """
+    # Arrange: a cell for each of the three.
+    parts = [
+        "\n```\nx = 1\n```\n",
+        '<svg viewBox="0 0 9 9"><circle r="4"/></svg>',
+        '<WritingBlock variant="email" subject="Kites">See you there.</WritingBlock>',
+    ]
+    cells = "".join(f"<table-cell>{part}</table-cell>" for part in parts)
+    # Act
+    table, drawing, _, draft, _ = split_layout(f"<table><table-row>{cells}</table-row></table>")
+    # Assert: the words fit, and what they announce is really there, in the same order.
+    assert isinstance(table, str)
+    assert "| *(code below)* | *(drawing below)* | *(draft below)* |" in table
+    assert "x = 1" in table
+    assert isinstance(drawing, DrawingBlock)
+    assert isinstance(draft, Directive)
+    assert draft.body == "See you there."
+
+
+# Arrange: values in braces that end with the text: words, a number, and a string whose quote
+# is open as well. An attribute before them shows that reading still works up to there.
+@pytest.mark.parametrize("value", ["Pier", "12", '"Pier'])
+def test_a_value_without_its_closing_brace_keeps_its_last_letter(value: str) -> None:
+    """A reply that was cut off in a tag still shows all that it has.
+
+    The last character was taken for the closing brace, whatever it was.
+    """
+    # Act and Assert: the whole value.
+    assert attributes_of(f' a="b" value={{{value}') == {"a": "b", "value": value}
+
+
+_PICTURE = '<AsyncImage query="a kite"/>'
+_NAMED = "*(A picture from the web was here: a kite.)*"
+
+
+# Arrange: an item that goes on at the left edge: in one line, in two, in an inner item, and
+# with a number. The picture below it is indented as far as the words of the item.
+@pytest.mark.parametrize(
+    "item",
+    [
+        "- Kites fly\nhigh.\n\n  ",
+        "- Kites fly\nvery\nhigh.\n\n  ",
+        "- Kites\n  - fly\nhigh.\n\n    ",
+        "1. Kites fly\nhigh.\n\n   ",
+    ],
+)
+def test_a_picture_stays_in_an_item_that_goes_on_at_the_left_edge(item: str) -> None:
+    """In Markdown, a paragraph of an item can go on in a line that isn't indented.
+
+    Such a line was taken for the end of the list. So the picture below it lost its
+    indentation, and stood below the list instead of in its item.
+    """
+    # Act and Assert: the spaces before the picture are still there.
+    assert _markdown(f"{item}{_PICTURE}\n- Next") == f"{item}{_NAMED}\n- Next"
+
+
+# Arrange: text at the left edge that does end the list: after an empty line, as a heading, or
+# behind a heading or code.
+@pytest.mark.parametrize(
+    "above",
+    ["- Kites\n\nNew words", "- Kites\n# Heading", "- Kites\n# Heading\nwords", "- # Kites\nwords"],
+)
+def test_a_picture_below_a_list_that_ended_is_not_in_it(above: str) -> None:
+    """Only a line that goes on with the words of an item belongs to it.
+
+    Any other text at the left edge ends the list, and a picture that kept its spaces after
+    that could be taken for something else.
+    """
+    # Act and Assert: the picture is a paragraph of its own, without spaces.
+    assert _markdown(f"{above}\n\n  {_PICTURE}") == f"{above}\n\n{_NAMED}"
+
+
+def test_indented_text_in_an_item_that_goes_on_at_the_left_edge_is_no_code() -> None:
+    """What is indented below an item is a part of it, and is read like any other text.
+
+    The line at the left edge was taken for the end of the list, and then the same spaces
+    mean code. So the tags in there were shown instead of being read.
+    """
+    # Arrange: four spaces, which belong to the item in both halves. In the second one, a
+    # heading has ended the list, and they do mean code.
+    inside = '    <Entity value="Pier"/> is old.'
+    # Act and Assert
+    assert _markdown(f"- Kites fly\nhigh.\n\n{inside}") == (
+        "- Kites fly\nhigh.\n\n    Pier is old."
+    )
+    ended = f"- Kites\n# Boats\n\n{inside}\n\n<text>End</text>"
+    assert inside in _markdown(ended)
+
+
+# Arrange: a quote, one that goes on in a line without ">", and a list in a quote.
+@pytest.mark.parametrize("above", ["> Kites", "> Kites\nfly high.", "> - Kites\nfly high."])
+def test_a_picture_below_a_quote_is_not_in_a_list(above: str) -> None:
+    """A quote is no list item, and what stands below it without ">" is not in it.
+
+    Its sign was taken for the mark of an item, so the picture kept spaces that mean nothing
+    there.
+    """
+    # Act and Assert: the picture is a paragraph of its own, without spaces.
+    assert _markdown(f"{above}\n\n  {_PICTURE}") == f"{above}\n\n{_NAMED}"
+
+
+def test_a_picture_below_a_quote_in_an_item_stays_in_the_item() -> None:
+    """In an item that starts with a quote, only the marks before the quote are the item's."""
+    # Arrange: the picture is indented as far as the quote, which is where the item starts.
+    item = "- > Kites\n\n  "
+    # Act and Assert: the spaces are still there.
+    assert _markdown(f"{item}{_PICTURE}") == f"{item}{_NAMED}"

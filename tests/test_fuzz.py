@@ -328,7 +328,8 @@ def cited_texts(draw: st.DrawFn) -> tuple[str, dict[str, Any]]:
 @settings(deadline=None)
 @given(cited_texts())
 def test_random_citations_never_crash(case: tuple[str, dict[str, Any]]) -> None:
-    from convoviz.chatgpt.citations import render_text
+    from factory import render_text
+
     from convoviz.model import strip_citations
 
     text, meta = case

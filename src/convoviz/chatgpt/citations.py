@@ -25,9 +25,7 @@ import orjson
 from convoviz.chatgpt.literals import (
     LiteralRanges,
     Pieces,
-    expanded,
     hold_literals,
-    take_pictures,
     without_marks_after_code,
     without_strays,
 )
@@ -127,32 +125,6 @@ _PICTURE_TYPES = ("image_group", "image_v2")
 _PICTURE_MARKERS = ("image_group", "i")
 
 
-def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> TextBlock:
-    """Replace the citation markers of an assistant reply, in one self-contained step.
-
-    This is for text that needs nothing else done to it. The parser calls
-    ``resolve_citations`` itself, because drafts, layout components and drawings have to be
-    read while the code is still set aside. Only the tests use this function. Here the code
-    is put back at once in its source form, not translated: ``<escape>`` tags are dropped,
-    and a ``<CodeBlock>`` gets blank lines around it. The marks around the web pictures are
-    turned into positions.
-
-    Args:
-        text: The reply as the export has it, untouched: the positions in ``meta`` count
-            from its start.
-        meta: The message's ``metadata``, which says what the markers stand for.
-        diagnostics: Collects the kinds of references that are not known yet.
-
-    Returns:
-        The text with encoded references, the pages they stand for, and the web pictures
-        with their places in the text.
-    """
-    pieces = Pieces()
-    block = resolve_citations(text, meta, diagnostics, pieces)
-    text, pictures = take_pictures(expanded(block.text, pieces, as_source=True), pieces, "")
-    return TextBlock(text, block.sources, pictures)
-
-
 def resolve_citations(
     text: str, meta: dict[str, Any], diagnostics: Diagnostics, pieces: Pieces
 ) -> TextBlock:
@@ -160,10 +132,10 @@ def resolve_citations(
 
     The order of the steps is what makes this right:
 
-    1. The positions in the export (``content_references``, or in older messages
-       ``citations``) are used on the untouched text. They count characters from the start
-       of the reply, so removing even one character first would move every later one to the
-       wrong words.
+    1. The positions in the export (``content_references``, in older messages ``citations``,
+       or both) are used on the untouched text, and all at once. They count characters from
+       the start of the reply, so changing even one character first would move every later
+       one to the wrong words.
     2. Characters that could pass for a mark of ``literals`` are removed, and the markers
        that no position covered are resolved by their own content.
     3. The private-use characters that are left are removed, in code too. So are old source
@@ -195,25 +167,25 @@ def resolve_citations(
     # The numbers below count from the start of the reply as it was written, so until they
     # are used no character may go, and nothing can be set aside.
     refs = meta.get("content_references")
-    if isinstance(refs, list) and refs:
-        spans = _content_reference_spans(text, refs, sources, diagnostics, pieces)
-        text = _apply_spans(text, spans)
-        text = _place_pictures(text, refs, pieces)
-        footnote = _footnote_sources(refs)
-    else:
-        footnote = []
+    refs = refs if isinstance(refs, list) else []
+    spans = _content_reference_spans(text, refs, sources, diagnostics, pieces) if refs else []
 
-    # Older messages have this instead of the references above. These positions fit only as
-    # long as nothing was replaced before, so a message with both would not come out right.
+    # Older messages have this instead of the references above. Should a message have both,
+    # the two are applied together, since the positions of each fit only the untouched text.
     legacy = meta.get("citations")
     if isinstance(legacy, list) and legacy:
-        text = _apply_spans(text, _legacy_spans(text, legacy, sources))
+        spans = _with_legacy_spans(text, legacy, sources, spans)
+    text = _apply_spans(text, spans)
+
+    # The lists of pictures without a position go to the markers that are left now.
+    text = _place_pictures(text, refs, pieces)
+    footnote = _footnote_sources(refs)
 
     # Only now may characters go: nothing below counts from the start of the reply.
     text = _without_highlights(without_strays(text))
     if _OPEN in text:
         lookup = _search_result_lookup(meta)
-        products = _product_lookup(refs if isinstance(refs, list) else [])
+        products = _product_lookup(refs)
         text = _MARKER_RE.sub(lambda m: _render_marker(m, lookup, products, sources), text)
 
     # A reader has no use for ChatGPT's private-use characters, in code either, so these go
@@ -291,9 +263,21 @@ def pages_found(text: str, meta: dict[str, Any]) -> tuple[Source, ...]:
 
 
 def _apply_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
-    """Apply non-overlapping (start, end, replacement) spans right to left."""
+    """Replace the parts of a text that spans name, from the last to the first.
+
+    In this order, a replacement moves only text that is already done. Of two spans that
+    start at the same place, the longer one comes first: an empty span is an insertion
+    before it, and the two don't overlap.
+
+    Args:
+        text: The text that the positions count in.
+        spans: Start, end and replacement of each, in any order.
+
+    Returns:
+        The text with the replacements. A span that reaches into one further on is skipped.
+    """
     last_start = len(text) + 1
-    for start, end, replacement in sorted(spans, key=lambda s: s[0], reverse=True):
+    for start, end, replacement in sorted(spans, key=lambda s: s[:2], reverse=True):
         if end > last_start:
             continue  # overlaps an already-applied span
         text = text[:start] + replacement + text[end:]
@@ -346,7 +330,9 @@ def _locate(
 
     If neither fits, the text is searched for. The first place counts where no earlier
     reference that was replaced starts, and that is not an ordinary word in code: two
-    references with the same text belong to two places, in their order.
+    references with the same text belong to two places, in their order. A text of nothing but
+    spaces is not searched for. It stands between all words, so the first place would be a
+    wrong one, and two words of the reply would be joined there.
 
     Args:
         text: The untouched reply.
@@ -372,7 +358,7 @@ def _locate(
             and (matched is None or text[cp_start:cp_end] == matched)
         ):
             return cp_start, cp_end
-    if matched:
+    if matched and matched.strip():
         position = text.find(matched)
         while position >= 0 and (
             position in taken or _is_quoted(text, (position, position + len(matched)), code)
@@ -499,10 +485,11 @@ def _sources_from_items(ref: dict[str, Any]) -> list[Source]:
     """Collect the pages that a reference names, from whichever field has them.
 
     The export has used several fields for this. Of ``items``, ``sources`` and
-    ``fallback_items``, the first that holds a dictionary is used, even if that has neither
-    address nor title. If none does, the reference itself may be the page. If no page has
-    come out of all this, the plain addresses in ``safe_urls`` are used, which some product
-    references have.
+    ``fallback_items``, the first that names a page is used, which takes an address or a
+    title. One with only empty entries says nothing, so the next one is read: otherwise the
+    page that it names would be missing in the note. If none names a page, the reference
+    itself may be the page. If that isn't one either, the plain addresses in ``safe_urls``
+    are used, which some product references have.
 
     Args:
         ref: One entry of ``content_references``.
@@ -523,6 +510,9 @@ def _sources_from_items(ref: dict[str, Any]) -> list[Source]:
             supporting = item.get("supporting_websites")
             if isinstance(supporting, list):
                 found.extend(_source(s) for s in supporting if isinstance(s, dict))
+
+        # Entries without address and title must not keep the next field from being read.
+        found = [s for s in found if s.url or s.title]
         if found:
             break
     if not found and isinstance(ref.get("url"), str):
@@ -602,7 +592,8 @@ def _image_links(ref: dict[str, Any], pieces: Pieces) -> str:
 def _picture_group(ref: dict[str, Any]) -> PictureGroup:
     """Read the pictures of a reference, with what is needed to show or download them.
 
-    Each is linked to its page, or else to itself; one without an address is left out.
+    Each is linked to its page, or else to itself if the page has no web address; one
+    without any is left out.
     ``key``, which names the saved file, is OpenAI's address if there is one, else the
     linked one.
 
@@ -618,7 +609,8 @@ def _picture_group(ref: dict[str, Any]) -> PictureGroup:
         if not isinstance(entry, dict):
             continue
         image = entry.get("image_result") if isinstance(entry.get("image_result"), dict) else entry
-        url = clean_url(_text(image.get("url")) or _text(image.get("content_url")))
+        # Checked one by one: a page that is no web address must not hide the picture's own.
+        url = clean_url(_text(image.get("url"))) or clean_url(_text(image.get("content_url")))
         if url:
             title = _text(image.get("title")) or "Image"
             # OpenAI's copy, large or else small. The page's own picture is never fetched.
@@ -759,8 +751,8 @@ def clean_url(url: str | None) -> str | None:
 
     ChatGPT adds ``utm_source=chatgpt.com`` to the links it cites. It says where the reader
     came from and nothing about the page. That parameter goes, with what separated it from
-    the others, and so does a "?" or "&" at the very end. It is not found if a "#" follows
-    it.
+    the others, and so does a "?" or "&" at the very end. A "#" and what follows it, which
+    name a place on the page, stay.
 
     Args:
         url: An address from the export or from a tag.
@@ -771,9 +763,10 @@ def clean_url(url: str | None) -> str | None:
     """
     if not url or not url.startswith(("http://", "https://")):
         return None
-    # Drop the parameter, and keep the "?" or "&" before it only if another one follows.
+    # Drop the parameter, and keep the "?" or "&" before it only if another one follows. The
+    # parameters end at a "#", which is only looked at, so that it stays in the address.
     url = re.sub(
-        r"([?&])utm_source=chatgpt\.com(&|$)",
+        r"([?&])utm_source=chatgpt\.com(&|(?=#)|$)",
         lambda m: m.group(1) if m.group(2) else "",
         url,
     )
@@ -789,25 +782,37 @@ def _alt(ref: dict[str, Any]) -> str | None:
     return re.sub(r"\[([^\]]+)\]\(\)", r"\1", alt)
 
 
-def _legacy_spans(text: str, citations: list[Any], sources: _Sources) -> list[tuple[int, int, str]]:
-    """Find the spans of an older export's ``citations``, and the references for them.
+def _with_legacy_spans(
+    text: str, citations: list[Any], sources: _Sources, spans: list[tuple[int, int, str]]
+) -> list[tuple[int, int, str]]:
+    """Add the spans of an older export's ``citations`` to those of ``content_references``.
 
     Unlike ``content_references``, these say nothing about the text at their positions, so
     they can't be checked or searched for. They are taken as Python's own, and not tried as
     UTF-16 like in ``_locate``. One that is out of range or lies in ordinary code is
     skipped.
 
+    Two replacements of the same text would spoil each other, so where one shares a character
+    with a span of ``content_references``, only one of the two can count. That is the span
+    that is already there, since those say which text they mean. It gives way only if it
+    would put nothing in the text, lies wholly in the older one, and the older one names a
+    page: otherwise the page would be missing in the note. One that doesn't count is skipped
+    before its page is added, or the page would get a number that nothing in the text uses.
+
     Args:
         text: The untouched reply.
         citations: The message's ``citations``, of any shape.
         sources: Receives the pages that are cited.
+        spans: The spans of the message's ``content_references``. The list isn't changed.
 
     Returns:
-        Start, end and replacement for each. The replacement is empty for a source that has
-        neither address nor title, so the placeholder goes away all the same.
+        Start, end and replacement for each of both kinds that counts. The replacement is
+        empty for an older source that has neither address nor title, so the placeholder
+        goes away all the same.
     """
     code = LiteralRanges(text)
-    spans: list[tuple[int, int, str]] = []
+    kept = spans
+    found: list[tuple[int, int, str]] = []
     for cit in citations:
         if not isinstance(cit, dict):
             continue
@@ -817,15 +822,38 @@ def _legacy_spans(text: str, citations: list[Any], sources: _Sources) -> list[tu
         if _is_quoted(text, (start, end), code):
             continue
         meta = cit.get("metadata") if isinstance(cit.get("metadata"), dict) else {}
-        spans.append((start, end, sources.marker([_source(meta)])))
-    return spans
+        source = _source(meta)
+
+        # The spans that share a character with this one. They go only if nothing is lost.
+        shared = [s for s in kept if start < s[1] and s[0] < end]
+        if shared:
+            says_nothing = all(not new and start <= a and b <= end for a, b, new in shared)
+            if not says_nothing or not (source.url or source.title):
+                continue
+            kept = [s for s in kept if s not in shared]
+        found.append((start, end, sources.marker([source])))
+    return kept + found
 
 
 # --------------------------------------------------------------------------- markers
 
 
 def _search_result_lookup(meta: dict[str, Any]) -> dict[str, Source]:
-    """Map ``turn0search3``-style tokens to sources via ``search_result_groups``."""
+    """Map tokens such as ``turn0search3`` to the pages that the searches found.
+
+    A token is put together from the three parts of an entry's ``ref_id``: the turn, the
+    kind of result and its number. Of two entries with the same token, the later one counts.
+    An entry with neither address nor title is left out, so that it can't replace one that
+    names a page, and so that its token counts as unknown: ``pages_found`` then lists the
+    pages of the reply instead of showing nothing.
+
+    Args:
+        meta: The message's ``metadata``, of which any part can be missing or have another
+            shape.
+
+    Returns:
+        The sources by their tokens.
+    """
     lookup: dict[str, Source] = {}
     groups = meta.get("search_result_groups")
     if not isinstance(groups, list):
@@ -844,7 +872,9 @@ def _search_result_lookup(meta: dict[str, Any]) -> dict[str, Source]:
                 ref_id.get("ref_index"),
             )
             if isinstance(turn, int) and isinstance(rtype, str) and isinstance(index, int):
-                lookup[f"turn{turn}{rtype}{index}"] = _source(entry)
+                source = _source(entry)
+                if source.url or source.title:
+                    lookup[f"turn{turn}{rtype}{index}"] = source
     return lookup
 
 

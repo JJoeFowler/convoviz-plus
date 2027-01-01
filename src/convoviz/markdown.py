@@ -86,6 +86,38 @@ _NO_ROW_RE = re.compile(r"[ \t>]*+(?:#{1,6}[ \t]|[-*+][ \t]|\d{1,9}[.)][ \t]|```
 _MAX_ROWS = 1_000
 
 
+# What is no paragraph, or ends one without an empty line: a heading, a quote, a table, a
+# tag, a code block, or a rule. The last part is a mark of ``literals``, which stands for code
+# or the like while that is set aside.
+_NO_PARAGRAPH_RE = re.compile(
+    r"#{1,6}(?:[ \t]|$)|[>|<]|```|~~~|(?:(?:\*[ \t]*+){3,}|(?:-[ \t]*+){3,}|(?:_[ \t]*+){3,})$"
+    r"|\ue2f0\d+\ue2f1"
+)
+
+
+def continues_paragraph(line: str, above: str) -> bool:
+    """Tell whether a line at the left edge goes on with the paragraph above it.
+
+    In Markdown, such a line also belongs to a list item if the paragraph does, although it
+    isn't indented. So it doesn't end the list, and what is indented below it is still in
+    the item.
+
+    Args:
+        line: A line that starts with a character, and with no mark of a list.
+        above: The line directly above it.
+
+    Returns:
+        True if both are words of one paragraph. False if the line above has no words, or if
+        either of the two starts something of its own, such as a heading or a code block.
+        The marks of a list before the words of the line above don't matter.
+    """
+    # Only the first match, which is at the start, even if it is empty.
+    words = LIST_MARKS_RE.sub("", above, count=1)
+    return bool(words.strip()) and not (
+        _NO_PARAGRAPH_RE.match(line) or _NO_PARAGRAPH_RE.match(words)
+    )
+
+
 def is_in_table(before: str, after: str) -> bool:
     """Tell whether what stands between two texts is in a row of a table.
 

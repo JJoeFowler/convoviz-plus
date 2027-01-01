@@ -3,8 +3,9 @@ from __future__ import annotations
 import time
 
 import pytest
+from factory import render_text
 
-from convoviz.chatgpt.citations import render_text
+from convoviz.chatgpt.citations import clean_url
 from convoviz.diagnostics import Diagnostics
 from convoviz.model import CITE_CLOSE, CITE_OPEN, Source
 
@@ -384,3 +385,213 @@ def test_a_mark_after_code_in_a_list_goes() -> None:
     code = "- ```py\n  x = 1\n  ```"
     # Act and Assert: the block is closed and still in the list.
     assert _render(f"{code}【1†src】.\n\nWords.").text == f"{code}\n\nWords."
+
+
+# Arrange: what can stand behind the parameter: a place on the page, words to highlight, or
+# another parameter. In the last one, the parameter belongs to another site.
+@pytest.mark.parametrize(
+    ("address", "clean"),
+    [
+        ("https://a.example/x?utm_source=chatgpt.com#prices", "https://a.example/x#prices"),
+        (
+            "https://a.example/?b=1&utm_source=chatgpt.com#:~:text=kg",
+            "https://a.example/?b=1#:~:text=kg",
+        ),
+        ("https://a.example/?utm_source=chatgpt.com&b=1#top", "https://a.example/?b=1#top"),
+        (
+            "https://a.example/?utm_source=chatgpt.community#top",
+            "https://a.example/?utm_source=chatgpt.community#top",
+        ),
+    ],
+)
+def test_the_tracking_mark_goes_from_an_address_with_a_place_on_the_page(
+    address: str, clean: str
+) -> None:
+    """ChatGPT's tracking mark says nothing about the page, wherever it is in the address.
+
+    It was found only at the end of an address or before another parameter, so it stayed in
+    every link to a certain place on a page.
+    """
+    # Act and Assert: only the mark is gone. What follows the "#" still leads to the place.
+    assert clean_url(address) == clean
+
+
+# Arrange: what the first field can hold without naming a page: nothing that is known, or an
+# address that can't be linked.
+@pytest.mark.parametrize("empty", [{}, {"url": "", "title": " "}, {"url": "about:blank"}])
+def test_an_entry_without_a_page_does_not_hide_the_page(empty: dict) -> None:
+    """A reference can name its page in several fields, and the first ones may say nothing.
+
+    The first field with any entry was used, even if that was empty. Then the sentence had
+    no footnote, although the export knew the page.
+    """
+    # Arrange: an empty entry in the first field, and the page in the second one.
+    page = {"url": "https://a.example/kites", "title": "Kites"}
+    ref = {"type": "webpage", "matched_text": "XX", "items": [empty], "sources": [page]}
+    # Act
+    block = _render("Fact XX.", {"content_references": [ref]})
+    # Assert: the footnote is there, and leads to the page.
+    assert block.text == f"Fact {_cite(0)}."
+    assert block.sources == (Source("https://a.example/kites", "Kites"),)
+
+
+def test_an_empty_search_result_does_not_replace_a_page() -> None:
+    """Two search results can have the same token, and one of them may say nothing.
+
+    The later one counts, which lost the page if that one was empty.
+    """
+    # Arrange: a page, and after it an entry with the same token and nothing else.
+    ref_id = {"turn_index": 0, "ref_type": "search", "ref_index": 1}
+    page = {"ref_id": ref_id, "url": "https://a.example/kites", "title": "Kites"}
+    meta = {"search_result_groups": [{"entries": [page, {"ref_id": ref_id}]}]}
+    # Act
+    block = _render(f"Fact{OPEN}cite{SEP}turn0search1{CLOSE}.", meta)
+    # Assert: the marker still leads to the page.
+    assert block.text == f"Fact{_cite(0)}."
+    assert block.sources == (Source("https://a.example/kites", "Kites"),)
+
+
+def test_a_picture_is_linked_to_itself_if_its_page_has_no_web_address() -> None:
+    """A page that can't be linked must not take the picture with it.
+
+    Only one of the two addresses was looked at, and if that was no web address, the picture
+    was left out of the note without a word.
+    """
+    # Arrange: a page that isn't on the web, and the address of the picture itself.
+    image = {"url": "about:blank", "content_url": "https://a.example/kite.png", "title": "Kite"}
+    ref = {"type": "image_v2", "matched_text": "XX", "images": [image]}
+    # Act and Assert: the picture is there, with the address that works.
+    assert _render("XX", {"content_references": [ref]}).text == (
+        "- [Kite](<https://a.example/kite.png>)"
+    )
+
+
+def test_old_and_new_source_marks_in_one_message_stay_in_their_places() -> None:
+    """The positions of both kinds count from the start of the untouched reply.
+
+    The old ones were used after the new ones had already changed the text. So they cut out
+    words further on, and put the source there.
+    """
+    # Arrange: three marks. The first is known to both kinds, as the export may say the same
+    # twice; the second only to the old kind, and the third only to the new one.
+    text = "Kites fly【1†a】. Boats float【2†b】. Trains roll【3†c】."
+    pages = [Source(f"https://{name}.example/", name) for name in ("kites", "boats", "trains")]
+    places = [
+        (text.index(mark), text.index(mark) + 5) for mark in ("【1†a】", "【2†b】", "【3†c】")
+    ]
+    new = [
+        {
+            "type": "webpage",
+            "matched_text": text[places[n][0] : places[n][1]],
+            "start_idx": places[n][0],
+            "end_idx": places[n][1],
+            "items": [{"url": pages[n].url, "title": pages[n].title}],
+        }
+        for n in (0, 2)
+    ]
+    old = [
+        {
+            "start_ix": places[n][0],
+            "end_ix": places[n][1],
+            "metadata": {
+                "url": f"{pages[n].url}{'?old' if n == 0 else ''}",
+                "title": pages[n].title,
+            },
+        }
+        for n in (0, 1)
+    ]
+    # Act
+    block = _render(text, {"content_references": new, "citations": old})
+    # Assert: every word is there, and each mark became the number of its own page. The old
+    # address of the first page isn't among the sources, since nothing uses it.
+    assert block.text == f"Kites fly{_cite(0)}. Boats float{_cite(2)}. Trains roll{_cite(1)}."
+    assert block.sources == (pages[0], pages[2], pages[1])
+
+
+# Arrange: a block in a quote, in a quote in a quote, and in a quote in a list. In the last
+# one, only the inner quote ends, and the outer one goes on.
+@pytest.mark.parametrize(
+    ("before", "after"), [("> ", ""), ("> > ", ""), ("- > ", ""), ("> > ", "> ")]
+)
+def test_an_open_block_in_a_quote_ends_with_the_quote(before: str, after: str) -> None:
+    """Markdown ends a code block where the quote ends that it is in, also without a fence.
+
+    The block once went on to the next fence. From there on, code was taken for text and
+    text for code, so old source marks stayed in the text.
+    """
+    # Arrange: a block that is never closed. Below the quote there are two marks that have
+    # to go, one in the text and one behind another block, and one in code that has to stay.
+    below = before.replace("-", " ")
+    quote = f"{before}```py\n{below}x = 1"
+    code = f"{after}```\n{after}'【9†src】'\n{after}```"
+    text = f"{quote}\n{after}\n{after}Words【1†src】.\n\n{code}【2†src】\n\nEnd【3†src】."
+    # Act and Assert: the three marks in the text are gone, and all else is the same.
+    assert _render(text).text == f"{quote}\n{after}\n{after}Words.\n\n{code}\n\nEnd."
+
+
+def test_the_end_of_a_block_in_a_quote_may_lack_its_mark() -> None:
+    """A reply can forget the ">" before the last line of a block in a quote.
+
+    Read strictly, that line would start another block, up to the end of the reply. So it is
+    still taken for the end, and the text below it is read as text.
+    """
+    # Arrange: the last line of the block has no ">".
+    code = "> ```py\n> x = 1\n```"
+    # Act and Assert: the mark in the text goes.
+    assert _render(f"{code}\n\nWords【1†src】.").text == f"{code}\n\nWords."
+
+
+# Arrange: what the newer reference can put in place of the old mark: nothing, as its kind is
+# not shown; nothing, as it has no page; or a place of no length just before the mark.
+@pytest.mark.parametrize(
+    "ref",
+    [
+        {"type": "hidden", "start_idx": 9, "end_idx": 14},
+        {"type": "webpage", "start_idx": 9, "end_idx": 14, "items": [{}]},
+        {"type": "hidden", "start_idx": 9, "end_idx": 9},
+    ],
+)
+def test_an_old_source_mark_counts_if_the_new_one_says_nothing(ref: dict) -> None:
+    """Of two references for the same text, the one that names a page is worth keeping.
+
+    The newer kind normally comes first. But if it puts nothing in the text, the page that
+    the older one names would be missing in the note, and nothing would say so.
+    """
+    # Arrange: the older kind, which knows the page.
+    page = {"url": "https://a.example/kites", "title": "Kites"}
+    old = {"start_ix": 9, "end_ix": 14, "metadata": page}
+    # Act
+    block = _render("Kites fly【1†a】 high.", {"content_references": [ref], "citations": [old]})
+    # Assert: the footnote stands where the mark was.
+    assert block.text == f"Kites fly{_cite(0)} high."
+    assert block.sources == (Source("https://a.example/kites", "Kites"),)
+
+
+@pytest.mark.parametrize("length", [0, 1])
+def test_a_reference_to_a_space_does_not_join_two_words(length: int) -> None:
+    """A reference can say that it stands for a space, at a place where there is none.
+
+    Its text was then searched for, and the first space of the reply was taken out.
+    """
+    # Arrange: the list of sources at the very end, where no character follows.
+    text = "Kites fly high."
+    ref = {"type": "sources_footnote", "matched_text": " ", "start_idx": len(text)}
+    ref["end_idx"] = len(text) + length
+    # Act and Assert: every space is still there.
+    assert _render(text, {"content_references": [ref]}).text == text
+
+
+def test_many_open_blocks_in_quotes_are_read_quickly() -> None:
+    """Each open block in a quote is looked at only as far as its quote goes.
+
+    If each one searched the rest of the reply for its end, twice as many would take four
+    times as long.
+    """
+    # Arrange: 20,000 quotes with a block that is never closed. That many would take about
+    # half a minute.
+    text = "> ```py\n> x = 1\nwords\n" * 20_000
+    # Act
+    start = time.perf_counter()
+    _render(text)
+    # Assert
+    assert time.perf_counter() - start < 5
