@@ -215,6 +215,37 @@ def _materialize_messages(
 def _parse_message(
     node_id: str, raw: dict[str, Any], canvases: dict[str, _Canvas], ctx: _Context
 ) -> Message | None:
+    """Turn one raw message into the message that the note shows.
+
+    Custom instructions are recorded before anything is dropped, since they are in hidden
+    messages. Then hidden messages, those of the system and content that only steers the
+    model are dropped. The rest is read by the first of these that fits:
+
+    1. An assistant's message with a ``recipient`` other than "all" is a call of a tool.
+    2. A message of a tool is its answer. So is one of a role that isn't known.
+    3. ``thoughts`` are steps of the reasoning.
+    4. An assistant's message that has the flag for it is a progress note. Newer exports
+       lack the flag, so a text that is followed by a reasoning step is one too.
+    5. ``reasoning_recap``, such as "Thought for 12s", is a panel with a title and no text.
+    6. Anything else is said by the user or the assistant, and read by its content type. For
+       a user, the uploaded files that the parts don't show are added.
+
+    An assistant's answer and a progress note are both looked at for a Markdown version
+    first, and only then for their parts. Both can have drawings and layout components.
+
+    Args:
+        node_id: The id of the message in the conversation's tree.
+        raw: The message as the export has it, with any field missing or of another type.
+        canvases: The Canvas documents on this branch by their ids. A tool call that writes
+            one changes them.
+        ctx: What the messages of the conversation share.
+
+    Returns:
+        The message, or None if there is nothing to show.
+
+    Raises:
+        Exception: Anything. The caller reports it, and only this message is lost.
+    """
     author = _dict(raw.get("author"))
     role_raw = _str(author.get("role")) or "assistant"
     name = _str(author.get("name"))
@@ -275,11 +306,21 @@ def _parse_message(
 def _interactive_fallback(
     content: dict[str, Any], meta: dict[str, Any], ctx: _Context
 ) -> dict[str, Any]:
-    """Use the Markdown version of an interactive reply instead of its widget markup.
+    """Use the Markdown version of an interactive reply instead of its JSX-like markup.
 
-    Interactive replies keep JSX-like markup (``<box>``, ``DIL.useState(...)``) in
-    ``parts`` and the Markdown ChatGPT falls back to in
-    ``metadata.model_dil_v2.fallbackMarkdown``.
+    The markup is in ``parts`` and the version in
+    ``metadata.model_dil_v2.fallbackMarkdown``, which was written for reading. Its missing
+    drawings are put back. Newer exports often don't have it, and then ``split_layout``
+    translates the markup.
+
+    Args:
+        content: The message's content.
+        meta: The message's metadata.
+        ctx: Counts how many replies had such a version.
+
+    Returns:
+        The content with the Markdown version as its only part, or ``content`` itself if
+        there is none.
     """
     fallback = _dict(meta.get("model_dil_v2")).get("fallbackMarkdown")
     if not isinstance(fallback, str) or not fallback.strip():
@@ -288,12 +329,26 @@ def _interactive_fallback(
     # ``<escape>`` wraps a literal character, such as ``<`` in inline code. Outside code it
     # stays for now: without it, the text it protects could be read as markup.
     text = unescaped_in_code(fallback)
-    # The Markdown version usually leaves the reply's drawings out.
     return {**content, "parts": [add_missing_drawings(_join_parts(content.get("parts")), text)]}
 
 
 def _progress_note(blocks: list[Block]) -> list[Block]:
-    """Put a note's text in the reasoning panel, with what a panel can't hold in between."""
+    """Put a note's text in the reasoning panel, with what a panel can't hold in between.
+
+    A progress note is what ChatGPT writes between two steps of its reasoning. The panel is
+    a folded text, so a drawing or a list of pages in the note ends one panel, and a new one
+    starts after it. The order has to stay: "This one corrects it:" only makes sense below
+    the drawing it is about.
+
+    Args:
+        blocks: The note, read like an answer.
+
+    Returns:
+        The same blocks in the same order, with each text as a reasoning block. References
+        are taken out of the text, since a panel has no footnotes, and the places of web
+        pictures are moved by what was removed before them. A text without any words is left
+        out.
+    """
     note: list[Block] = []
     for block in blocks:
         if not isinstance(block, TextBlock):
@@ -341,12 +396,42 @@ def _content_blocks(
 def _parts(
     role: Role, parts: Any, meta: dict[str, Any], node_id: str, ctx: _Context
 ) -> list[Block]:
+    """Read the parts of a message: text, and files between them.
+
+    Text in several parts that follow each other is one text. Reading each by itself would
+    be wrong, since the positions of citations count from the start of all of it. A file
+    ends the text before it, so that everything stays in its order.
+
+    Args:
+        role: Who said it. Only an assistant's text is searched for citations, components
+            and drawings. Any other text is taken as it is.
+        parts: The message's ``parts``, normally a list.
+        meta: The message's metadata, for the citations.
+        node_id: The id of the message, for the names of pictures and for reports.
+        ctx: Receives counts, and the kinds of parts that aren't known.
+
+    Returns:
+        The blocks of the message in their order; none if ``parts`` is no list.
+    """
     if not isinstance(parts, list):
         return []
     blocks: list[Block] = []
     text_buffer: list[str] = []
 
     def flush() -> None:
+        """Turn the text that was collected so far into blocks, and start a new one.
+
+        For an assistant, the order of the steps matters:
+
+        1. Citations, on the untouched text, because the export gives them as positions in
+           it. This also sets code blocks aside until step 3 is done.
+        2. Links that only work in ChatGPT, and drafts written as ``:::writing``.
+        3. Components, drawings and ``<WritingBlock>`` drafts, in what is left.
+        4. The places of web pictures, once nothing moves any more.
+
+        The pages that a search found come last, if the export doesn't say which of them a
+        tag means.
+        """
         text = "".join(text_buffer)
         text_buffer.clear()
         if not text.strip():
@@ -371,6 +456,8 @@ def _parts(
                         ctx.diagnostics.count(kind)
                         blocks.append(part)
                     elif part.strip():
+                        # The number of blocks so far makes the key of a picture different
+                        # in each piece of the text, and the same again in the next run.
                         shown, pictures = take_pictures(part, pieces, f"{node_id}-{len(blocks)}")
                         blocks.append(TextBlock(shown, block.sources, pictures))
             if pages := pages_found(text, meta):

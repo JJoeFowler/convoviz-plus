@@ -86,7 +86,23 @@ def config_path() -> Path:
 
 @dataclass(frozen=True, slots=True)
 class Config:
-    """Resolved settings."""
+    """The settings of one run, from the config file and the command line.
+
+    They are read once and don't change. A setting from the file is checked when it is read,
+    so a value that can't be used never gets here from there.
+
+    Attributes:
+        output: The folder that the archive is written to.
+        layout: How the notes are sorted into folders.
+        name_separator: What stands between the date and the title in the name of a note.
+        insights: Whether the page with the charts is written.
+        ignored_words: Words to leave out of the word clouds, in small letters.
+        web_pictures: Whether web pictures may be downloaded. Off by default, because it is
+            the only thing that makes convoviz go online.
+        saved_chats: A folder of chats saved with the browser extension AI Chat Exporter, to
+            take web pictures from, or None. The command line checks that it exists.
+        render: The settings under ``[markdown]``, which only the notes need.
+    """
 
     output: Path = field(default_factory=default_output)
     layout: Layout = "year"
@@ -107,6 +123,8 @@ class Config:
         return config
 
 
+# The settings that stand at the top of the file. ``with_overrides`` uses this too, to tell
+# them from those of ``render``, so a new one has to be added here.
 _TOP_KEYS = frozenset(
     {
         "output",
@@ -149,6 +167,28 @@ def load_config(path: Path | None = None) -> Config:
 
 
 def _from_dict(data: dict[str, Any], path: Path) -> Config:
+    """Check the settings of a config file, one by one.
+
+    Any mistake stops the run before anything is written. A setting that is ignored without
+    a word, such as one with a typing error, would only be noticed when the notes are wrong.
+
+    Texts are tidied on the way: the separator is brought to the NFC form before its bytes
+    are counted, tags and ignored words that are empty are left out, and an empty
+    ``timezone`` means the computer's own.
+
+    Args:
+        data: What the file says.
+        path: The file, for the messages.
+
+    Returns:
+        The settings, with the default for each that the file doesn't have.
+
+    Raises:
+        ConfigError: If a setting isn't known, is in the wrong part of the file, or has a
+            value that can't be used. Also for a file of version 0.x, with how to replace
+            it.
+    """
+
     def fail(message: str) -> ConfigError:
         return ConfigError(f"{path}: {message}")
 
@@ -192,6 +232,8 @@ def _from_dict(data: dict[str, Any], path: Path) -> Config:
     if "web_pictures" in data:
         config = replace(config, web_pictures=_bool(data["web_pictures"], "web_pictures", fail))
     if "saved_chats" in data:
+        # An empty text would mean the current folder, which nobody asks for by leaving it
+        # empty.
         if not isinstance(data["saved_chats"], str) or not data["saved_chats"].strip():
             raise fail("saved_chats must be a folder path")
         config = replace(config, saved_chats=Path(data["saved_chats"]).expanduser())

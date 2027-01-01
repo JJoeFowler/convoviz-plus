@@ -1,4 +1,9 @@
-"""Layout components in ChatGPT's replies, turned into Markdown (all made up)."""
+"""Layout components in ChatGPT's replies, turned into Markdown (all made up).
+
+About 1,250 replies of one export were full of tags such as ``<box>``. Most tests here are
+about what can go wrong without a notice: a word that is lost, a number in the wrong column,
+or code that is changed. A note with such a mistake looks right.
+"""
 
 from __future__ import annotations
 
@@ -18,12 +23,30 @@ from convoviz.tree import linearize
 
 
 def _markdown(text: str) -> str:
+    """Turn components into Markdown.
+
+    Args:
+        text: The reply.
+
+    Returns:
+        The Markdown. A test that uses this expects no drawing and no draft, so there must
+        be only one piece.
+    """
     (only,) = split_layout(text)
     assert isinstance(only, str)
     return only
 
 
 def _blocks(markup: str, metadata: dict | None = None) -> list:
+    """Read one reply from a made-up conversation, as a real run does.
+
+    Args:
+        markup: The reply.
+        metadata: What the export says about it, such as its sources.
+
+    Returns:
+        The blocks of the reply.
+    """
     builder = ConversationBuilder()
     builder.user("hello")
     builder.assistant(markup, metadata=metadata or {})
@@ -33,7 +56,18 @@ def _blocks(markup: str, metadata: dict | None = None) -> list:
 
 
 def _note(markup: str, metadata: dict | None = None) -> str:
-    """What the reader of the note gets for a reply."""
+    """Work out what the reader of the note gets for a reply.
+
+    A test that looks only at one step can't see what the next one does to its result, such
+    as a backslash before a dollar sign. This goes through all of them.
+
+    Args:
+        markup: The reply.
+        metadata: What the export says about it.
+
+    Returns:
+        The part of the note below the heading of the reply.
+    """
     builder = ConversationBuilder()
     builder.user("hello")
     builder.assistant(markup, metadata=metadata or {})
@@ -43,6 +77,10 @@ def _note(markup: str, metadata: dict | None = None) -> str:
     return text.split("ChatGPT", 1)[1].split("\n\n", 1)[1].strip()
 
 
+# Arrange: a case for most kinds of components, and then those that once went wrong: a tag
+# that is never closed, a name in angle brackets that is no tag, neighbors on one line, and
+# ">" or quotes within an attribute. The names say which. The last one is ordinary HTML,
+# which isn't ChatGPT's markup.
 @pytest.mark.parametrize(
     ("markup", "markdown"),
     [
@@ -158,10 +196,20 @@ def _note(markup: str, metadata: dict | None = None) -> str:
     ],
 )
 def test_components_become_markdown(markup: str, markdown: str) -> None:
+    """Each component becomes the Markdown that a person would have written for it.
+
+    Taking the tags away is not enough: a title would be a word like any other, and
+    neighbors would be glued together. The exact result is compared, since one line break
+    more or less can change what Markdown makes of it.
+    """
+    # Act and Assert: the whole Markdown, so nothing can be added or lost either.
     assert _markdown(markup) == markdown
 
 
 def test_a_table_keeps_its_columns() -> None:
+    """A table is a real table, with its numbers on the right if they were."""
+    # Arrange: an empty cell first, which must not be left out, or everything after it moves
+    # to the left. "A | B" has the sign that ends a cell in Markdown.
     markup = (
         "<table>\n"
         "  <table-row><table-cell> </table-cell>"
@@ -169,17 +217,26 @@ def test_a_table_keeps_its_columns() -> None:
         "  <table-row><table-cell>A | B</table-cell><table-cell>$5</table-cell></table-row>\n"
         "</table>"
     )
+    # Act and Assert: two columns in every row, and the "|" of the text with a backslash.
     assert _markdown(markup) == "|  | Cost |\n| --- | ---: |\n| A \\| B | $5 |"
 
 
 def test_a_table_without_a_header_gets_an_empty_one() -> None:
+    """The first row of a table is not always its head.
+
+    Markdown makes the first row bold and calls it the head. Here that would be "1 hand",
+    which is as much a value as the one below it.
+    """
+    # Arrange: two rows of the same kind, with nothing that names the columns.
     row = "<table-row><table-cell>{}</table-cell><table-cell>{}</table-cell></table-row>"
     markup = f"<table>{row.format('1 hand', '4 fingers')}{row.format('1 arm', '9 hands')}</table>"
+    # Act and Assert: an empty head, with both rows below it.
     assert _markdown(markup) == (
         "|  |  |\n| --- | --- |\n| 1 hand | 4 fingers |\n| 1 arm | 9 hands |"
     )
 
 
+# Arrange: an example of the components themselves, as code of its own and in a sentence.
 @pytest.mark.parametrize(
     "code",
     [
@@ -188,10 +245,19 @@ def test_a_table_without_a_header_gets_an_empty_one() -> None:
     ],
 )
 def test_code_is_not_touched(code: str) -> None:
+    """Code that shows a component must still show it.
+
+    Somebody who asks how these tags are written needs to see them in the note.
+    """
+    # Act and Assert: alone, it doesn't count as markup at all.
     assert _markdown(code) == code
+    # Act and Assert: with real markup in the same reply, only that is translated. This is
+    # the harder case, since the whole reply is read then.
     assert code in _markdown(f"{code}\n\n<box>\n  <text>x</text>\n</box>")
 
 
+# Arrange: everything that looks like the markup and isn't: HTML with the same tag names, a
+# line of C, names of types, and tags that are only mentioned as code.
 @pytest.mark.parametrize(
     "text",
     [
@@ -205,19 +271,41 @@ def test_code_is_not_touched(code: str) -> None:
     ],
 )
 def test_text_without_the_markup_is_unchanged(text: str) -> None:
+    """A reply that doesn't use the markup is not touched.
+
+    Older replies don't have it, but some have words in angle brackets. Reading these as
+    tags once made them disappear.
+    """
+    # Act and Assert: one piece, the same to the letter.
     assert split_layout(text) == [text]
 
 
 def test_a_list_keeps_its_code_and_a_line_its_break() -> None:
+    """What Markdown itself means by spaces must be kept.
+
+    Two spaces at the end of a line are a line break, and those in front of a line keep it
+    in its list. A cleanup that trims every line would destroy both.
+    """
+    # Arrange: code within a list, and a line that ends with two spaces.
     text = "1. One\n\n   ```py\n   x = 1\n   ```\n\n2. Two  \n   more"
+    # Act and Assert: a component after it makes sure that the reply is read as markup.
     assert _markdown(f"{text}\n\n<text>end</text>") == f"{text}\n\nend"
 
 
 def test_code_in_a_list_item_stays_in_it() -> None:
+    """Code in an item of a list moves only as far as the markup was indented.
+
+    Moving it to the left edge, as was once done, ends the list at the code.
+    """
+    # Arrange: the code is indented by the item, and has its own place in it.
     markup = "<list>\n  <list-item>One\n    ```py\n    x = 1\n    ```\n  </list-item>\n</list>"
+    # Act and Assert: two spaces are left, which is what keeps it in the item.
     assert _markdown(markup) == "- One\n  ```py\n  x = 1\n  ```"
 
 
+# Arrange: code that starts on the line of a list mark, an inner one, or a quote. One starts
+# at the left edge and has a line in it that looks like the end but is indented too far, two
+# have two blank lines in a row, and one has a list after it.
 @pytest.mark.parametrize(
     "code",
     [
@@ -230,10 +318,21 @@ def test_code_in_a_list_item_stays_in_it() -> None:
     ],
 )
 def test_code_is_the_same_wherever_it_starts(code: str) -> None:
+    """Code starts also behind the mark of a list or a quote.
+
+    When that wasn't recognized, tags inside the code were removed, and the rest of the
+    reply was taken for code instead.
+    """
+    # Arrange: a sentence with real markup behind the code.
     after = 'After **x** <Entity value="y"/> end'
+    # Act and Assert: the code is the same, and the sentence is read, so the end was found
+    # where it is.
     assert _markdown(f"{code}\n\n{after}") == f"{code}\n\nAfter **x** y end"
 
 
+# Arrange: words in places where the markup has no room for them: behind the last cell of a
+# row, in a row without cells or table, in a picture that is described by its attributes, or
+# behind the name of a type.
 @pytest.mark.parametrize(
     ("markup", "expected"),
     [
@@ -267,62 +366,122 @@ def test_code_is_the_same_wherever_it_starts(code: str) -> None:
     ],
 )
 def test_no_words_are_lost_or_doubled(markup: str, expected: str) -> None:
+    """Words in an unusual place are shown, and only once.
+
+    Each of these was once dropped, or was there twice. Words that are in no cell can't be
+    in the table, so they go below it.
+    """
+    # Act and Assert: the whole result, which shows both.
     assert _markdown(markup) == expected
 
 
 def test_a_code_block_owns_everything_up_to_its_end() -> None:
+    """A code block reaches up to its own end, whatever it has in it.
+
+    The search for the two kinds of code once took two passes, and each could start in the
+    middle of the other's code.
+    """
+    # Arrange: fences inside, one of them opened and never closed. A search that counts
+    # fences would take the closing tag for code.
     markup = (
         "<CodeBlock>\nrun: |\n    ```\n    a\n    ```\n```py\n</CodeBlock>\n\n<text>After.</text>"
     )
+    # Act and Assert: everything is in one block, whose own fence is longer than those in
+    # it. "After." is outside.
     assert _markdown(markup) == ("````\nrun: |\n    ```\n    a\n    ```\n```py\n````\n\nAfter.")
 
 
 def test_code_in_a_table_goes_below_it() -> None:
+    """A cell is a single line, and code is not.
+
+    Code that was squeezed into the cell once lost its end, so the rest of the note was
+    shown as code. Here the cell says where it is.
+    """
+    # Arrange: a cell with code, and a row with only one cell, which must be filled up.
     markup = (
         "<table><table-row><table-cell>A</table-cell><table-cell>\n```py\nx = 1\n```\n"
         "</table-cell></table-row><table-row>All words</table-row></table>"
     )
+    # Act and Assert: the table is complete, and the code follows below it.
     assert _markdown(markup) == (
         "|  |  |\n| --- | --- |\n| A | *(code below)* |\n| All words |  |\n\n```py\nx = 1\n```"
     )
 
 
 def test_code_inside_a_component_is_unindented_and_kept() -> None:
+    """Code in a component is indented by the markup, but its own indentation counts.
+
+    If all spaces were taken away, Python code would no longer run. If none were, four of
+    them could turn it into code of another kind.
+    """
+    # Arrange: Python, where the indentation is a part of the code, and with a tag in it.
     markup = "<box>\n  ```python\n  if x:\n      <text>\n  ```\n</box>"
+    # Act and Assert: moved to the left by two spaces, the inner line is still four further
+    # in.
     assert _markdown(markup) == "```python\nif x:\n    <text>\n```"
 
 
 def test_a_code_block_component_becomes_a_fence_longer_than_the_one_inside() -> None:
+    """A fence ends at the first line with at least as many backticks.
+
+    With three around code that has three in it, the block would end in the middle.
+    """
+    # Arrange: an example of Markdown with a code block in it.
     markup = '<CodeBlock language="markdown">\n```\nx\n```\n</CodeBlock>'
+    # Act and Assert: four backticks around it, and the language is kept.
     assert _markdown(markup).strip() == "````markdown\n```\nx\n```\n````"
 
 
 def test_a_chart_becomes_a_table() -> None:
+    """The note can't draw a chart, but it can have its numbers.
+
+    Those are often all that a reply says about them, since the chart itself is only in
+    ChatGPT.
+    """
+    # Arrange: the data of a small chart, with a sign that belongs in front of its values.
     markup = (
         '<Chart content={{"chartType":"bar","meta":{"title":"Sales"},"xKey":"year",'
         '"series":[{"dataKey":"n","label":"Sold","valuePrefix":"$"}],'
         '"data":[{"year":"2025","n":3}]}}/>'
     )
+    # Act
     text = _markdown(markup)
+    # Assert: the title, and a row with its name and its value. "$3" shows that the sign was
+    # used, and not only the number copied.
     assert "**Sales**" in text
     assert "| 2025 | $3 |" in text
 
 
 def test_a_part_that_computes_what_it_shows_is_kept_as_its_source() -> None:
+    """A part that computes what it shows can't be translated, so it is kept as it is.
+
+    Running it is not possible here, and leaving it out would hide that something is
+    missing.
+    """
+    # Arrange: a loop in a box, with a paragraph before and after it.
     markup = (
         "Before.\n\n<box>\n  {#each [1, 2] as n}\n    <text>{n}</text>\n  {/each}\n</box>\n\nAfter."
     )
+    # Act
     text = _markdown(markup)
+    # Assert: the whole box is folded with its tags, not only the loop, and the sentences
+    # around it are outside.
     assert text.startswith("Before.\n\n<details>\n<summary>Interactive part (source)</summary>")
     assert "```jsx\n<box>\n  {#each [1, 2] as n}" in text
     assert text.endswith("</details>\n\nAfter.")
 
 
 def test_a_drawing_in_a_box_stays_between_its_neighbors() -> None:
+    """A drawing keeps its place between the words around it.
+
+    It is taken out of the markup as a block of its own, so its place could get lost.
+    """
+    # Arrange and Act: words right before and after the drawing, all in one box.
     svg = '<svg viewBox="0 0 9 9"><circle cx="4" cy="4" r="3"/></svg>'
     before, drawing, after = split_layout(
         f"<box>\n  <text>One</text>\n  {svg}\n  <text>Two</text>\n</box>"
     )
+    # Assert: three pieces, in the order of the reply.
     assert isinstance(before, str)
     assert isinstance(after, str)
     assert isinstance(drawing, DrawingBlock)
@@ -330,31 +489,60 @@ def test_a_drawing_in_a_box_stays_between_its_neighbors() -> None:
 
 
 def test_a_writing_block_is_a_document() -> None:
+    """A draft, such as an email, is a document of its own in the note."""
+    # Arrange: a short email with a sentence before it.
     markup = 'Here:\n\n<WritingBlock id="1" variant="email" subject="Hi">\nDear A,\n</WritingBlock>'
+    # Act
     blocks = _blocks(markup)
+    # Assert: it has the text of the email, and no tag is left in the rest.
     document = next(b for b in blocks if isinstance(b, DocumentBlock))
     assert document.content.strip() == "Dear A,"
     assert "<WritingBlock" not in "".join(b.text for b in blocks if isinstance(b, TextBlock))
 
 
 def test_a_draft_is_markdown_and_ends_where_its_tag_does() -> None:
+    """A draft ends at its closing tag, and its text is translated like any other.
+
+    It was once rewritten in an older form that ends at a line ":::". A draft with such a
+    line in it was cut off there.
+    """
+    # Arrange: that line, a code block without an end, and a tag, all inside the draft. The
+    # subject has quotes in quotes.
     markup = (
         '<text>Pre\n<WritingBlock variant=\'email\' subject={"Say \\"hi\\""}>\n'
         '<text>Hi <Entity value="Bob"/></text>\n:::\n```\nx\n</WritingBlock>\nPost</text>'
     )
+    # Act
     before, draft, after = _blocks(markup)
+    # Assert: the words around the draft are outside of it.
     assert (before.text.strip(), after.text.strip()) == ("Pre", "Post")
+    # Assert: nothing of the draft is missing, the tag in it became text, and its code block
+    # is closed, so that it can't swallow what follows in the note.
     assert isinstance(draft, DocumentBlock)
     assert (draft.kind, draft.title) == ("Email", 'Say "hi"')
     assert draft.content == "Hi Bob\n\n:::\n```\nx\n```"
 
 
 def test_a_writing_block_in_code_is_left_alone() -> None:
+    """A draft that is shown as code is an example, and not a draft.
+
+    It would otherwise be torn out of the block and become a document that nobody wrote.
+    """
+    # Arrange: the tag in an ordinary code block.
     text = "```\n<WritingBlock>\nx\n</WritingBlock>\n```"
+    # Act and Assert: nothing has changed.
     assert split_layout(text) == [text]
 
 
 def _groups(ref_id: dict | None) -> dict:
+    """Make the part of an export that lists the pages found for a reply.
+
+    Args:
+        ref_id: The number by which a tag can name the page. Newer exports leave it out.
+
+    Returns:
+        The metadata of the reply, with one page.
+    """
     entry = {"url": "https://example.com/a", "title": "Page A"}
     if ref_id:
         entry["ref_id"] = ref_id
@@ -362,26 +550,43 @@ def _groups(ref_id: dict | None) -> dict:
 
 
 def test_a_cite_tag_that_can_be_matched_is_a_footnote() -> None:
+    """If the export still says which page a tag means, the text has that page as a source."""
+    # Arrange: the number of the tag, in the three parts in which the export has it.
     ref_id = {"turn_index": 0, "ref_type": "search", "ref_index": 1}
+    # Act: read a reply with that tag.
     (block,) = _blocks('So it is.<Cite ref="turn0search1"/>', _groups(ref_id))
+    # Assert: the page is with the text, where the footnotes are made from it.
     assert isinstance(block, TextBlock)
     assert [s.url for s in block.sources] == ["https://example.com/a"]
 
 
 def test_pages_are_listed_when_cite_tags_cannot_be_matched() -> None:
+    """If it doesn't say so, the reply gets a list of its pages instead.
+
+    Guessing the page would put a wrong source behind a sentence. Leaving the pages out
+    would lose them.
+    """
+    # Arrange and Act: the same tag and the same page, but without the number.
     text, pages = _blocks('So it is.<Cite refs={["turn0search1"]}/>', _groups(None))
+    # Assert: no trace of the tag is in the sentence, and the page is in a block of its own.
     assert text.text == "So it is."
     assert isinstance(pages, PagesBlock)
     assert [p.title for p in pages.pages] == ["Page A"]
 
 
 def test_a_note_in_the_reasoning_panel_is_markdown_too() -> None:
+    """Notes in the reasoning panel use the same markup, and were read by other code."""
+    # Arrange and Act: a box, marked by the export as a note from before the answer.
     (block,) = _blocks(
         "<box>\n  <text>Looking.</text>\n</box>", {"is_thinking_preamble_message": True}
     )
+    # Assert: reasoning, and not an answer, without the tags.
     assert block == ReasoningBlock("Looking.")
 
 
+# Arrange: most repeat something without its end, or many spaces. For each piece, a careless
+# search reads everything after it once more. The last ones do that in the search for code,
+# in the check for markup, or at the start of a line.
 @pytest.mark.parametrize(
     "markup",
     [
@@ -410,11 +615,20 @@ def test_a_note_in_the_reasoning_panel_is_markdown_too() -> None:
     ],
 )
 def test_odd_markup_is_read_quickly(markup: str) -> None:
+    """No reply may hold up the run, however strange it is.
+
+    100,000 spaces once took 28 seconds, and 240,000 characters of open tags took 76. A
+    reply that was cut off can look like that.
+    """
+    # Act: read it. What comes out doesn't matter here.
     start = time.perf_counter()
     split_layout(markup)
+    # Assert: far below what it takes if the time grows with the square of the length.
     assert time.perf_counter() - start < 2
 
 
+# Pieces of replies that are hard to read: tags with and without an end, loops, signs that
+# begin code or a value, and what is between them.
 _PIECES = st.sampled_from(
     [
         "<box>",
@@ -461,12 +675,20 @@ _PIECES = st.sampled_from(
 @settings(max_examples=300, deadline=None)
 @given(st.lists(_PIECES, max_size=40).map("".join))
 def test_no_markup_raises(markup: str) -> None:
+    """Whatever the markup looks like, reading it causes no error.
+
+    An error costs the whole message. The tests above have the cases that somebody thought
+    of, and this one puts pieces together at random.
+    """
+    # Act and Assert: no exception. What comes out can't be known for random markup.
     split_layout(markup)
 
 
 # ------------------------------------------------------------------- literal text
 
 
+# Arrange: what earlier steps look for in the text: a draft in its older form, blank lines
+# to shorten, a source, and components.
 @pytest.mark.parametrize(
     "code",
     [
@@ -478,15 +700,30 @@ def test_no_markup_raises(markup: str) -> None:
     ids=["draft", "blank lines", "source", "components"],
 )
 def test_nothing_in_a_code_block_component_is_changed(code: str) -> None:
+    """Code has to be set aside before the drafts, the blank lines and the tags are dealt with.
+
+    It was once set aside only when the tags were read. By then, a Python text with two
+    blank lines had lost one, which changes what the program does.
+    """
+    # Arrange: a page that fits the source, so that it would really be replaced.
     metadata = _groups({"turn_index": 0, "ref_type": "search", "ref_index": 1})
+    # Act and Assert: in the finished note, the code is the same to the letter.
     assert _note(f"<CodeBlock>\n{code}\n</CodeBlock>", metadata) == f"```\n{code}\n```"
 
 
 def test_indented_code_is_not_read_as_components() -> None:
+    """Four spaces make code too, without any fence.
+
+    This kind was forgotten at first, as nothing marks its start or its end but the spaces.
+    """
+    # Arrange: a tag that would become the word "Alice", as an example of such a tag.
     code = '    <Entity value="Alice"/>'
+    # Act and Assert: it is still there, while the tag in the sentence below was read.
     assert _note(f'Write:\n\n{code}\n\nDone <Entity value="B"/>.') == f"Write:\n\n{code}\n\nDone B."
 
 
+# Arrange: the same example in the reply itself and in its Markdown version, which puts the
+# tags around the "<" alone.
 @pytest.mark.parametrize(
     ("markup", "metadata"),
     [
@@ -503,44 +740,97 @@ def test_indented_code_is_not_read_as_components() -> None:
     ids=["reply", "markdown version"],
 )
 def test_escaped_text_is_shown_and_not_read(markup: str, metadata: dict) -> None:
+    """``<escape>`` is ChatGPT's way of saying that a text is not to be read as tags.
+
+    Its own tags were once removed first. What was between them was then read like the rest,
+    and only the word "Alice" was left of the example.
+    """
+    # Act and Assert: the example is visible in the note. The "<" is written so that
+    # Markdown shows it, too.
     assert _note(markup, metadata) == 'Type &lt;Entity value="Alice"/> now.'
 
 
 def test_a_code_block_between_escape_tags_stays_one() -> None:
+    """Real replies also put these tags around a whole code block.
+
+    It must stay a code block. If its text were made harmless like the rest, the note would
+    show a lot of "&lt;".
+    """
+    # Arrange: code with a heading and a tag in it, which are only text there.
     code = "```markdown\n# Head\n    <box>\n```"
+    # Act and Assert: the block is the same, without the tags around it.
     assert _note(f"See:\n\n<escape>{code}</escape>\n\nEnd.") == f"See:\n\n{code}\n\nEnd."
 
 
 def test_a_reply_cannot_forge_the_marks_of_what_is_set_aside() -> None:
+    """Convoviz marks its places in the text with characters that have no meaning.
+
+    A reply that has these characters itself must not be able to point at such a place.
+    """
+    # Arrange: what looks like two such marks, and real code and markup, which must come out
+    # as always.
     text = "a\ue2f00\ue2f1b \ue2f00\ue2f2 <text>c</text> `d`"
-    assert not any("\ue2f0" <= char <= "\ue2ff" for char in _note(text))
+    # Act and Assert: the whole text. Of the forged marks only the numbers are left, and
+    # nothing was put in their place.
+    assert _note(text) == "a0b 0 c `d`"
 
 
+# Arrange: the number of a piece that does exist, and one that doesn't.
 @pytest.mark.parametrize("number", [0, 999])
 def test_a_mark_that_appears_only_when_a_value_is_read_is_text(number: int) -> None:
+    r"""A value can contain a mark that isn't visible until the value is decoded.
+
+    It is written as a code such as \ue2f3, so removing the characters at the start misses
+    it. Such a mark once led to a picture that didn't exist, and the error cost the whole
+    reply. Each real mark now has a random key, which no export can know.
+    """
+    # Arrange: both kinds of marks in their coded form, and a real picture after them, whose
+    # own mark must still work.
     forged = rf"\ue2f3{number}\ue2f4fake\ue2f5 \ue2f0{number}\ue2f1"
     markup = f'Before <Entity value={{"{forged}"}}/> after.\n\n<AsyncImage query="a dog"/>'
+    # Act and Assert: the forged marks are nothing but the letters and digits in them, and
+    # the real picture is at its place.
     shown = f"Before {number}fake {number} after.\n\n*(A picture from the web was here: a dog.)*"
     assert _note(markup) == shown
 
 
 def test_code_in_a_caption_or_a_picture_is_put_back() -> None:
+    """Code that was set aside must be put back in every place where text can end up.
+
+    A caption and the words for a picture don't go through the text of the reply, so they
+    were easy to forget. The note would show a strange mark instead of the code.
+    """
+    # Arrange and Act: a caption with code in it.
     drawing = '<svg viewBox="0 0 9 9"><rect width="3" height="3"/></svg>'
     blocks = _blocks(f"Look.\n\n{drawing}\n<caption>The `x` axis</caption>\n\nBye.")
+    # Assert: the code is back. The backslashes that Markdown needs are not the point here.
     (caption,) = [block.caption for block in blocks if isinstance(block, DrawingBlock)]
     assert caption.replace("\\", "") == "The `x` axis"
+    # Act and Assert: the same for the words that stand for a picture.
     shown = _note('Look.\n\n<AsyncImage query="a `b` dog"/>').replace("\\", "")
     assert shown.endswith("*(A picture from the web was here: a `b` dog.)*")
 
 
 def test_a_double_line_in_the_math_of_a_table_stays_double() -> None:
+    """In a formula, a line with a backslash means the double line of a norm.
+
+    In a table every line gets a backslash, and the table takes one away. The double line
+    became a single one, which is another formula.
+    """
+    # Arrange: a double and a single line in the formula, and a line in ordinary text beside
+    # it.
     row = r"<table-cell>\(\|x\| + |y|\)</table-cell><table-cell>a | b</table-cell>"
     note = _note(f"<table><table-row>{row}</table-row></table>")
+    # Act and Assert: the double line is now a word that has no line in it, and the others
+    # have one backslash each.
     assert r"$\Vert x\Vert  + \|y\|$ | a \| b |" in note
 
 
 def test_a_mark_in_the_details_of_an_export_is_text() -> None:
+    """Text also comes from the details of an export, and not only from the reply."""
+    # Arrange: a replacement text that has marks in it.
     ref = {"type": "alt_text", "matched_text": "HERE", "alt": "\ue2f30\ue2f4x\ue2f5\ue2f00\ue2f1"}
+    # Act and Assert: only the letters and digits between the characters are left of it.
     assert _note("Before HERE after.", {"content_references": [ref]}) == "Before 0x0 after."
 
 
@@ -548,12 +838,19 @@ def test_a_mark_in_the_details_of_an_export_is_text() -> None:
 
 
 def test_a_cell_across_two_columns_does_not_move_the_next() -> None:
+    """Markdown has no cells that reach across columns, so the places must be left empty.
+
+    Without that, the next cell moved to the left. The quantity 8 stood under "Cost", and
+    the table looked fine.
+    """
+    # Arrange: a cell across two of three columns, and a number behind it.
     markup = (
         "<table><table-row><table-cell>Product</table-cell><table-cell>Cost</table-cell>"
         "<table-cell>Quantity</table-cell></table-row><table-row>"
         "<table-cell colSpan={2}>Total items</table-cell><table-cell>8</table-cell>"
         "</table-row></table>"
     )
+    # Act and Assert: the 8 is in the third column.
     assert _note(markup).splitlines()[-2:] == [
         "| Product | Cost | Quantity |",
         "| Total items |  | 8 |",
@@ -561,38 +858,72 @@ def test_a_cell_across_two_columns_does_not_move_the_next() -> None:
 
 
 def test_a_cell_across_two_rows_keeps_its_column() -> None:
+    """A cell can also reach down into the next row, which then has one cell less."""
+    # Arrange: a cell for two rows. The second row has only the value.
     markup = (
         "<table><table-row><table-cell rowSpan={2}>Rice</table-cell><table-cell>1</table-cell>"
         "</table-row><table-row><table-cell>2</table-cell></table-row></table>"
     )
+    # Act and Assert: the 2 stays under the 1, and the first place of its row is empty.
     assert _note(markup).splitlines()[-2:] == ["| Rice | 1 |", "|  | 2 |"]
 
 
 def test_a_pie_chart_keeps_its_names() -> None:
+    """A pie chart names its parts by other keys than the other charts.
+
+    Those weren't known, so the note only said that there was a chart, although the export
+    had all its numbers.
+    """
+    # Arrange: the keys of a pie chart, and two parts.
     markup = (
         '<Chart content={{"chartType":"pie","nameKey":"name","valueKey":"value",'
         '"series":[{"dataKey":"value"}],'
         '"data":[{"name":"Rent","value":1000},{"name":"Food","value":250}]}}/>'
     )
+    # Act: read it up to the finished note.
     note = _note(markup)
+    # Assert: each number is beside its own name.
     assert "| Rent | 1000 |" in note
     assert "| Food | 250 |" in note
 
 
 def test_math_after_a_price_is_still_math() -> None:
+    """A formula that starts with a digit looks like an amount of money.
+
+    A later step puts a backslash before the dollar sign of a price. It once did that to the
+    formula as well, which then was no formula any more.
+    """
+    # Arrange and Act: a price and such a formula in one sentence, up to the finished note.
     note = _note('It costs $5 and <math value="2+2=4"/> ok')
+    # Assert: the price has the backslash and the formula doesn't.
     assert note == "It costs \\$5 and $2+2=4$ ok"
 
 
+# Arrange: no space around the equals sign, one, and a line break.
 @pytest.mark.parametrize("space", ["", " ", "\n  "])
 def test_a_greater_than_sign_in_single_quotes(space: str) -> None:
+    """A ">" in quotes belongs to the value, also if there are spaces before the quote.
+
+    The tag once ended behind the "A" then, and the rest of it stood in the note.
+    """
+    # Act and Assert: the whole value, and the text goes on behind the tag.
     assert _markdown(f"<Entity value{space}={space}'A > B'/> z") == "A > B z"
 
 
 def test_a_note_in_the_reasoning_panel_keeps_its_drawing_and_pages() -> None:
+    """A progress note keeps its order, and everything that belongs to it.
+
+    All its words were once put first, so a sentence about the drawing above it made no
+    sense, and the pages were thrown away.
+    """
+    # Arrange: a drawing between two sentences, and a source that can't be matched, so that
+    # there is a list of pages.
     metadata = {**_groups(None), "is_thinking_preamble_message": True}
     drawing = '<svg viewBox="0 0 9 9"><g/></svg>'
+    # Act
     blocks = _blocks(f'First.\n\n{drawing}\n\nThen.<Cite ref="turn9search9"/>', metadata)
+    # Assert: the reasoning is closed before the drawing and starts again after it, since a
+    # folded part can't hold either of the two.
     assert [type(block) for block in blocks] == [
         ReasoningBlock,
         DrawingBlock,
@@ -602,11 +933,21 @@ def test_a_note_in_the_reasoning_panel_keeps_its_drawing_and_pages() -> None:
 
 
 def test_many_code_spans_are_read_quickly() -> None:
+    """The end of the paragraph must not be searched for again at each piece of code.
+
+    With 80,000 pieces that took several seconds, and four times as long for twice as many.
+    """
+    # Act: read one long paragraph with 100,000 pieces of code.
     start = time.perf_counter()
     split_layout("<text>a</text> " + "`x` " * 100_000)
+    # Assert: that is quick. The tag at its start makes sure that it is read as markup at
+    # all.
     assert time.perf_counter() - start < 2
 
 
+# Arrange: the ways to write a formula: in single and double dollar signs, with spaces, and
+# with a backslash and a bracket. Then a formula with a backslash of its own before the
+# line, and one that is code and therefore none.
 @pytest.mark.parametrize(
     ("cell", "shown"),
     [
@@ -619,11 +960,26 @@ def test_many_code_spans_are_read_quickly() -> None:
     ],
 )
 def test_every_kind_of_math_in_a_table_keeps_its_lines(cell: str, shown: str) -> None:
+    r"""The double line must survive in all kinds of formulas, not only in one.
+
+    The first correction covered only those between ``\(`` and ``\)``.
+    """
+    # Arrange: a second cell, which moves if a line of the formula ends the first one.
     row = f"<table-cell>{cell}</table-cell><table-cell>b</table-cell>"
+    # Act and Assert: both cells, with exactly the backslashes that are needed.
     assert f"| {shown} | b |" in _note(f"<table><table-row>{row}</table-row></table>")
 
 
+# Arrange: two prices with a line between them, with and without letters in front, and a
+# pair of dollar signs with a digit right behind the first, which looks like a price.
 @pytest.mark.parametrize("cell", [r"$5 \| $6", r"US$5 \| C$", r"$2\|x\|$"])
 def test_money_in_a_table_is_no_math(cell: str) -> None:
+    """Two prices in a cell are not a formula between two dollar signs.
+
+    Treated as one, the line between them became the word "Vert" in the note. What starts
+    with a digit right behind the dollar sign is no formula either.
+    """
+    # Arrange: the prices in a cell, with a neighbor.
     row = f"<table-cell>{cell}</table-cell><table-cell>b</table-cell>"
+    # Act and Assert: nothing was put in place of the line.
     assert "Vert" not in _note(f"<table><table-row>{row}</table-row></table>")
