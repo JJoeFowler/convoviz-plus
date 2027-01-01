@@ -90,6 +90,8 @@ def convert(
     exports: Annotated[list[Path] | None, Parameter(name="EXPORT")] = None,
     /,
     *,
+    # None means that it wasn't given, here and down to ``saved_chats``, so that the config
+    # file decides.
     output: Annotated[Path | None, Parameter(name=["--output", "-o"])] = None,
     layout: Layout | None = None,
     branches: Branches | None = None,
@@ -352,6 +354,18 @@ def _check_output(output: Path) -> None:
 
 
 def _check_saved_chats(folder: Path | None) -> None:
+    """Stop if the folder of saved chats isn't there.
+
+    Without this, a typing error in its name would only show up as pictures that are
+    missing, after the whole run.
+
+    Args:
+        folder: What the user gave, or None if nothing was given.
+
+    Raises:
+        UsageError: If it is no folder. The run ends before the export is read or anything
+            is written.
+    """
     if folder is not None and not folder.is_dir():
         raise UsageError(f"There is no folder {folder} to take saved chats from.")
 
@@ -386,6 +400,28 @@ def _file_link(path: Path, label: str) -> str:
 
 
 def _run(paths: list[Path], settings: Config, *, force: bool, quiet: bool) -> int:
+    """Convert the exports, and say what was done.
+
+    The page with the charts is made before the notes are written and handed to the writer,
+    so that it counts as one of the archive's files.
+
+    Args:
+        paths: The exports, which were found or given.
+        settings: All settings of this run. Web pictures are looked for in any case, since
+            those that are saved already are used without any option.
+        force: Whether files that the user changed may be replaced.
+        quiet: Whether only errors are printed.
+
+    Returns:
+        The exit code: 1 if an error was reported, such as a conversation that could not be
+        converted, else 0. What could be converted is written either way.
+
+    Raises:
+        UsageError: If none of the exports has conversations.
+        SourceError: If an export can't be opened.
+        OSError: If a page of the account or the index can't be written. An error in a
+            single note is only reported.
+    """
     diagnostics = Diagnostics()
     started = time.monotonic()
     with make_workdir() as workdir:
@@ -431,6 +467,28 @@ def _run(paths: list[Path], settings: Config, *, force: bool, quiet: bool) -> in
 def _summary(
     report: WriteReport, diagnostics: Diagnostics, settings: Config, seconds: float
 ) -> None:
+    """Print what the run did, and what the user may want to do next.
+
+    The lines come in this order. Those with nothing to say are left out, except the first
+    two and the page to start with, so an ordinary second run is short:
+
+    1. How many notes there are, where, and how long it took.
+    2. How many are new, updated, renamed and unchanged.
+    3. Attachments that were copied or aren't in the export, and then web pictures.
+    4. Edited notes that lack something newer, with the first 5 paths. Then how many other
+       edited notes and how many deleted ones were left alone.
+    5. How many files were removed, and the names of all that were left alone.
+    6. The page to start with, and a hint about Obsidian if every note is new.
+    7. How many records were skipped, up to 5 warnings and up to 10 errors.
+    8. Up to 6 kinds of content that aren't known. If there are any, or an error, where to
+       report it.
+
+    Args:
+        report: What the writer did.
+        diagnostics: What went wrong or wasn't known, and the counts of pictures.
+        settings: The settings of this run.
+        seconds: How long it took.
+    """
     say = lambda text: console.print(text, soft_wrap=True)  # noqa: E731 - local shorthand
     where = f"[bold]{escape(_display(settings.output))}[/]"
     total = _plural(report.total_notes, "conversation")
@@ -508,6 +566,17 @@ def _summary(
 def _picture_summary(
     say: Callable[[str], None], report: WriteReport, diagnostics: Diagnostics
 ) -> None:
+    """Say how many web pictures are shown, and name notes that still miss some.
+
+    The notes are named because the user can do something about it: save these chats with
+    the browser extension. A run without the options for web pictures counts none, so
+    nothing is printed then.
+
+    Args:
+        say: Prints one line.
+        report: Has the paths of the notes with missing pictures.
+        diagnostics: Has the two counts.
+    """
     shown, missing = (diagnostics.counters[k] for k in ("web_pictures", "missing_web_pictures"))
     if shown:
         say(f"  {_plural(shown, 'web picture')} shown")

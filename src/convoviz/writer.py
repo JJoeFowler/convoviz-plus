@@ -200,21 +200,33 @@ class State:
 
 @dataclass(slots=True)
 class WriteReport:
-    """What a run did to the output folder."""
+    """What a run did to the output folder, for the summary at its end.
+
+    Attributes:
+        created: Notes written where there was none, also one that the user had deleted.
+        updated: Notes written again at the same path.
+        moved: Notes that got another path.
+        unchanged: Notes that were already right.
+        kept_edits: The paths of edited notes that may lack something newer.
+        edited_current: How many other edited notes were left alone.
+        deleted_skipped: How many notes the user deleted and that were not made again.
+        kept_files: Files that were left alone, as the user changed them or made them.
+        removed_files: How many files were removed that nothing needs any more.
+        without_pictures: The paths of notes that miss a web picture.
+        attachments_copied: How many attachments were copied.
+        attachments_missing: How many the export doesn't have.
+        total_notes: How many notes the archive has now.
+    """
 
     created: int = 0
     updated: int = 0
     moved: int = 0
     unchanged: int = 0
-    # Edited notes whose conversation has newer content that was not written.
     kept_edits: list[str] = field(default_factory=list)
-    # Edited notes with nothing newer in the export.
     edited_current: int = 0
     deleted_skipped: int = 0
     kept_files: list[str] = field(default_factory=list)
-    # Generated files no longer produced (a renamed document or project), removed.
     removed_files: int = 0
-    # Notes that still name a web picture instead of showing it, when they were asked for.
     without_pictures: list[str] = field(default_factory=list)
     attachments_copied: int = 0
     attachments_missing: int = 0
@@ -226,12 +238,33 @@ def _sha(data: bytes) -> str:
 
 
 def _file_sha(path: Path) -> str:
-    """The digest of a file, which is never whole in memory."""
+    """Work out the checksum of a file, which is never whole in memory.
+
+    Args:
+        path: The file. A picture in the archive can be of any size, as the user may have
+            replaced it.
+
+    Returns:
+        The same digest that ``_sha`` gives for its content.
+
+    Raises:
+        OSError: If it can't be read.
+    """
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def _same_content(one: Path, other: Path) -> bool:
+    """Tell whether two files have the same content.
+
+    Args:
+        one: A file.
+        other: Another one, or the same.
+
+    Returns:
+        False also if either can't be read: a file is only deleted if there surely is a
+        copy. The sizes are compared first, since that needs no reading.
+    """
     try:
         return one.stat().st_size == other.stat().st_size and _file_sha(one) == _file_sha(other)
     except OSError:
@@ -239,7 +272,17 @@ def _same_content(one: Path, other: Path) -> bool:
 
 
 def _file_identity(path: Path) -> tuple[int, int] | None:
-    """What says that two names are one file, or None if there is no such file."""
+    """Ask the file system which file a path leads to.
+
+    Names aren't enough: case may or may not matter, and a link can lead elsewhere.
+
+    Args:
+        path: Any path.
+
+    Returns:
+        The disk and the file's number on it, the same for every name of one file. None if
+        there is no such file.
+    """
     try:
         found = path.stat()
     except OSError:
@@ -248,7 +291,19 @@ def _file_identity(path: Path) -> tuple[int, int] | None:
 
 
 def _atomic_write(path: Path, data: bytes | Path) -> None:
-    """Write ``data``, or a copy of the file it names, so that ``path`` is never half done."""
+    """Write a file so that it is never half done, even if the run is stopped.
+
+    The content goes into a new file in the same folder, which then takes the place of the
+    old one in a single step.
+
+    Args:
+        path: Where it goes. Missing folders are made.
+        data: The content, or a file to copy it from piece by piece.
+
+    Raises:
+        OSError: If it can't be written or read. The old file is still there then, and the
+            new one is removed again.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=path.suffix)
     try:
@@ -302,7 +357,23 @@ def _candidate_paths(path: str, conv_id: str) -> Iterator[str]:
 
 
 class Writer:
-    """Writes one export into an output folder."""
+    """Writes one export into an output folder.
+
+    One object is used for one run. It reads what earlier runs recorded, writes what is new,
+    and removes what is no longer needed. What the user changed is kept unless ``force`` is
+    set.
+
+    Attributes:
+        output: The root of the archive.
+        pictures: Finds the web pictures.
+        options: What the user chose for the notes.
+        diagnostics: Receives errors and warnings.
+        layout: How notes are sorted into folders.
+        name_separator: What stands between date and title in a name.
+        force: Whether what the user changed may be replaced.
+        state: What convoviz knows about the files it wrote.
+        report: What this run did.
+    """
 
     def __init__(
         self,
@@ -315,6 +386,11 @@ class Writer:
         force: bool = False,
         pictures: WebPictures | None = None,
     ) -> None:
+        """Read what earlier runs recorded; nothing is written yet.
+
+        The arguments are those of the class. ``output`` may not exist yet, and without
+        ``pictures`` only those that were saved before are used.
+        """
         self.output = output
         self.pictures = pictures or WebPictures(diagnostics)
         self.options = options
@@ -328,11 +404,15 @@ class Writer:
         self._produced: set[str] = set()  # managed files generated this run
         # What an earlier run wrote, by its name without regard to case.
         self._recorded = {rel.casefold(): rel for rel in self.state.files}
-        # Where an earlier run put the web pictures of each owner's note.
+        # Where an earlier run put the web pictures of each owner's note. If the note moves,
+        # they are found there and don't have to be downloaded again, which may no longer be
+        # possible.
         self._picture_places: dict[str, list[PurePosixPath]] = defaultdict(list)
         for rel, owner in self.state.owners.items():
             if (folder := PurePosixPath(rel).parent).name == PICTURES_DIR:
                 self._picture_places[owner].append(folder.parent)
+        # Only their files may be removed as outdated. An owner is added when its note is on
+        # the disk.
         self._owners_done: set[str] = set()  # owners whose files were all generated
 
     def write(
@@ -427,6 +507,31 @@ class Writer:
     def _write_one(
         self, conversation: Conversation, claimed: dict[str, str], assets: AssetStore
     ) -> None:
+        """Write the note of one conversation, and the files that belong to it.
+
+        The order protects what is already there:
+
+        1. Find out whether the user edited or deleted the note. An edited one stays at its
+           place, also when the layout or the title would give it another one. For a deleted
+           one nothing more is done. For a note that is there without a record, this is only
+           known after step 2, when its text can be compared.
+        2. Save the pictures, make the text, and save the documents and drawings, all before
+           the note, so that it doesn't link to something that isn't there yet.
+        3. Write the note, unless it was edited or is right already.
+        4. Only then say that its older files may go. If the note was kept, or an error
+           stopped this, the note that is on the disk may still show them.
+
+        With ``force``, an edited or deleted note is written like any other.
+
+        Args:
+            conversation: The chat.
+            claimed: The path of each conversation's note, by id.
+            assets: Copies the attachments.
+
+        Raises:
+            OSError: If the note or a file of it can't be written. The caller reports it and
+                goes on with the next one. The next run tries again.
+        """
         rel = claimed[conversation.id]
         target = self.output / rel
         previous = self.state.entries.get(conversation.id)
@@ -441,6 +546,7 @@ class Writer:
             rel = previous.path
             target = self.output / rel
 
+        # The counter is for the whole run, so the difference tells about this note.
         missing_before = self.diagnostics.counters["missing_web_pictures"]
         owner = f"conversation:{conversation.id}"
         pictures = self._write_pictures(conversation, rel, owner)
@@ -514,6 +620,19 @@ class Writer:
         self._owners_done.add(owner)
 
     def _edited(self, entry: Entry) -> bool:
+        """Tell whether the user changed a note since convoviz wrote it.
+
+        Args:
+            entry: What was recorded about the note.
+
+        Returns:
+            True if its content isn't what was written. A note that isn't there was not
+            edited.
+
+        Raises:
+            OSError: If it is there and can't be read, for example because it is locked. It
+                is not known then whether it was edited, so it must not be written.
+        """
         path = self.output / entry.path
         try:
             return _sha(path.read_bytes()) != entry.sha256
@@ -523,7 +642,26 @@ class Writer:
     # ------------------------------------------------------------------ other files
 
     def _write_managed(self, rel: str, data: bytes, owner: str = "") -> None:
-        """Write a generated file unless the user changed it or it isn't convoviz's."""
+        """Write a generated file unless the user changed it or it isn't convoviz's.
+
+        A file with the content that is wanted, or the content that was written last time,
+        may be replaced. Any other one was changed or made by somebody else. It is left
+        alone and named in the summary, unless ``force`` is set.
+
+        A document can come back under a name that differs only in its case. On Windows and
+        macOS that is the same file, so its record is moved to the new name. Without that,
+        convoviz would take its own file for one of the user's.
+
+        Args:
+            rel: The path from the root of the archive.
+            data: The content.
+            owner: What the file was generated from, such as "project:<id>", or nothing for
+                a page of the whole archive. It can be removed later only if it has an
+                owner.
+
+        Raises:
+            OSError: If it can't be read or written.
+        """
         path = self.output / rel
         digest = _sha(data)
         self._produced.add(rel)
@@ -550,7 +688,17 @@ class Writer:
         self._recorded[rel.casefold()] = rel
 
     def _last_name(self, rel: str, owner: str) -> str:
-        """The name under which convoviz last wrote the file that is now ``rel``."""
+        """Find the name under which convoviz last wrote a file.
+
+        Args:
+            rel: The path that the file has now.
+            owner: What it is generated from. A file of another owner is never the same one.
+
+        Returns:
+            The old path if it differs from ``rel`` only in its case and both lead to one
+            file, or neither leads to any. Otherwise ``rel``, also if that has a record of
+            its own.
+        """
         old = self._recorded.get(rel.casefold(), rel)
         if rel in self.state.files or self.state.owners.get(old, owner) != owner:
             return rel
@@ -559,7 +707,15 @@ class Writer:
         return old if same else rel
 
     def _rename_case(self, old: str, new: str) -> None:
-        """Give a file its new name if only the case differs, for a copy of the folder on Linux."""
+        """Give a file its new spelling if only the case of its name differs.
+
+        That way links work after a copy to Linux. If that fails, it keeps the old one.
+
+        Args:
+            old: The path it has.
+            new: The path it should have. Nothing is done unless the names of the files,
+                without their folders, differ in their case alone.
+        """
         source, target = self.output / old, self.output / new
         if source.name != target.name and source.name.casefold() == target.name.casefold():
             with contextlib.suppress(OSError):  # under its old name it can be read here too
@@ -568,12 +724,26 @@ class Writer:
     def _write_pictures(
         self, conversation: Conversation, note: str, owner: str
     ) -> dict[str, list[str]]:
-        """Save a note's web pictures beside it; returns their paths from the note.
+        """Save a note's web pictures beside it.
 
-        A picture may be impossible to get again, so one that is there is never replaced.
+        They are saved before the note is written, one by one. A picture that can't be saved
+        costs only itself: there is a warning, and the note keeps its link.
+
+        A picture may be impossible to get again, so one that is there is never replaced,
+        also if the user edited it. Those that an earlier run put beside the note's old
+        place are used too.
+
+        Args:
+            conversation: The chat.
+            note: The path of its note from the root of the archive.
+            owner: What the files are recorded for.
+
+        Returns:
+            The paths of the saved pictures from the note, by ``WebPicture.key``.
         """
         folder = PurePosixPath(note).parent
         earlier = self._picture_places.get(owner, [])
+        # The note's own folder first, and each one only once.
         places = list(dict.fromkeys(self.output / p for p in [folder, *earlier]))
         written: dict[str, list[str]] = {}
         for key, path, source in self.pictures.files(conversation, places):
@@ -585,11 +755,27 @@ class Writer:
                 continue
             self._produced.add(rel)
             self.state.owners[rel] = owner
+            # The name can have got a number, so the link is made from what was really
+            # written.
             written.setdefault(key, []).append(PurePosixPath(rel).relative_to(folder).as_posix())
         return written
 
     def _write_picture(self, rel: str, data: bytes | Path) -> str:
-        """Save a picture as ``rel``, or under the next free name if another file has that."""
+        """Save a picture under its name, or under the next free one if another file has that.
+
+        Only a file that is written here is recorded as convoviz's. One that is there
+        already with the same content is used as it is, and stays the user's if it was.
+
+        Args:
+            rel: Where it should go, from the root of the archive.
+            data: The picture, or the file that has it.
+
+        Returns:
+            Where it is now.
+
+        Raises:
+            OSError: If it can't be read or written.
+        """
         path = PurePosixPath(rel)
         for number in itertools.count(1):
             name = path if number == 1 else path.with_stem(f"{path.stem} ({number})")
@@ -606,7 +792,17 @@ class Writer:
         return name.as_posix()
 
     def _write_account_pages(self, export: LoadedExport) -> list[tuple[str, str]]:
-        """Custom instructions, projects and memory; returns (label, path) for the index."""
+        """Write the pages about the account: custom instructions, projects and memory.
+
+        Args:
+            export: Everything that was read. Only Claude's export has projects and memory.
+
+        Returns:
+            The label and the path of each page, for the index.
+
+        Raises:
+            OSError: If one can't be written.
+        """
         pages: list[tuple[str, str]] = []
         tz = self.options.timezone
         instructions = render_instructions(export.conversations, self._link_from_root, tz)
@@ -617,6 +813,8 @@ class Writer:
         # documents keep that name for it too, even if its note is gone.
         present = {f"project:{project.id}" for project in export.projects}
         taken = {
+            # A document says by its folder which name is meant, and a note by its own name
+            # without ".md". Only what is still on the disk keeps a name.
             name if inside else name.removesuffix(".md")
             for rel, owner in self.state.owners.items()
             if owner.startswith("project:") and owner not in present
@@ -640,21 +838,28 @@ class Writer:
     def _remove_outdated(self) -> None:
         """Remove files generated for a conversation or project that no longer produces them.
 
-        Only owners handled in this run are considered, so a conversation missing
-        from a partial export keeps its files. A file the user changed is kept
-        (and forgotten); folders left empty are removed. A web picture is removed only when
-        the same one was saved elsewhere: there may be no other copy in the world.
+        Only owners handled in this run are considered, so a conversation missing from a
+        partial export keeps its files. A file the user changed is kept (and forgotten);
+        folders left empty are removed. A web picture is removed only when the same one was
+        saved elsewhere: it may be the only copy, so an unneeded one stays.
 
         A new name that differs only in its case is the same file on Windows and macOS, as
         is one in a folder that a link leads to. Such a file stays, under its new name.
+
+        This runs after the notes and the pages about the account were written, because only
+        then it is known what is still needed of theirs.
         """
         files: dict[tuple[int, int], str] = {}
+        # Asking the file system about every file is slow, so it is done only if something
+        # is about to go.
         if any(
             o in self._owners_done and r not in self._produced for r, o in self.state.owners.items()
         ):
             for rel in self._produced:
                 if (identity := _file_identity(self.output / rel)) is not None:
                     files[identity] = rel
+        # The pictures that this run saved or used, by whose they are and which picture it
+        # is. The title isn't looked at, since it is what may have changed.
         copies: dict[tuple[str, str | None], list[str]] = defaultdict(list)
         for rel in self._produced:
             if (path := PurePosixPath(rel)).parent.name == PICTURES_DIR:
@@ -663,6 +868,8 @@ class Writer:
             if owner not in self._owners_done or rel in self._produced:
                 continue
             path = self.output / rel
+            # The numbers 0 and 0 stand for a path that leads nowhere, so that it finds
+            # nothing.
             if (new := files.get(_file_identity(path) or (0, 0))) is not None:
                 recorded = self.state.files.pop(rel, None)
                 if recorded is not None:
@@ -677,6 +884,8 @@ class Writer:
             recorded = self.state.files.pop(rel, None)
             del self.state.owners[rel]
             try:
+                # Not the file that was written: the user changed it, or put another one
+                # there.
                 if not path.is_file() or _file_sha(path) != recorded:
                     continue
                 path.unlink()

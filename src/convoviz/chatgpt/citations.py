@@ -42,10 +42,16 @@ _OPEN, _SEP, _CLOSE = "\ue200", "\ue202", "\ue201"
 # Each segment is one separator plus non-separators, so a match splits only one way
 # (no catastrophic backtracking on long runs of separators).
 _MARKER_RE = re.compile(r"\ue200([A-Za-z_]+)((?:\ue202[^\ue200\ue201\ue202]*)*)\ue201")
+# ChatGPT's own private-use characters: whatever of them is left once the markers are
+# resolved is removed. The range stops at ``\ue2ef`` on purpose.
 _PUA_RE = re.compile(r"[\ue200-\ue2ef]")  # those after it are the marks of ``literals``
 _BARE_CITE_RE = re.compile(r"cite(?:turn\d+[a-z_]+\d+(?:L\d+-L\d+)?)+")
 _LEGACY_PLACEHOLDER_RE = re.compile(r"【\d+(?:†[^】]{0,80})?】")
+# Used to tell a span of ordinary words from a marker: ChatGPT's private-use characters,
+# those of ``literals``, or the bracket that starts an old ``【11†source】`` placeholder.
 _ANY_MARKER_RE = re.compile(r"[\ue200-\ue2ff【]")
+# A layout component that cites pages, such as ``<Cite refs={["turn0search3"]}/>``. Group 1
+# is everything after the equals sign, from which ``_TOKEN_RE`` takes the tokens.
 _CITE_TAG_RE = re.compile(r"<Cite\s+refs?=([^<>]*?)/>")
 _TOKEN_RE = re.compile(r"turn\d+[a-z_]+\d+")
 
@@ -71,6 +77,17 @@ _LINK_TYPES = frozenset(
 
 
 class _Sources:
+    """The pages cited in one reply, each kept once and numbered in the order it is added.
+
+    The numbers are the ones that the encoded references in the text hold, and they index
+    the ``sources`` of the finished block. So a source is never removed or moved once it has
+    a number.
+
+    Two sources are the same page if they have the same address. Only sources without an
+    address are compared by their title, because two searches can give one page different
+    titles.
+    """
+
     def __init__(self) -> None:
         self.items: list[Source] = []
         self._index: dict[tuple[str | None, str | None], int] = {}
@@ -83,6 +100,18 @@ class _Sources:
         return self._index[key]
 
     def known(self, source: Source) -> bool:
+        """Tell whether a source already has a number, without giving it one.
+
+        The "Sources" list under a reply repeats pages that the text cites. This is how the
+        caller finds the ones that are left, which would otherwise not be in the note at
+        all.
+
+        Args:
+            source: The page to look for, compared the way ``add`` compares it.
+
+        Returns:
+            True if ``add`` was called with the same page before.
+        """
         return (source.url, None if source.url else source.title) in self._index
 
     def marker(self, sources: list[Source]) -> str:
@@ -92,12 +121,32 @@ class _Sources:
         return CITE_OPEN + ",".join(map(str, ids)) + CITE_CLOSE
 
 
+# What the export calls a list of web pictures in ``content_references``, and what the
+# marker for such a list is called in the text. Both come in two spellings.
 _PICTURE_TYPES = ("image_group", "image_v2")
 _PICTURE_MARKERS = ("image_group", "i")
 
 
 def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> TextBlock:
-    """Replace citation markers in assistant ``text`` using message ``meta``."""
+    """Replace the citation markers of an assistant reply, in one self-contained step.
+
+    This is for text that needs nothing else done to it. The parser calls
+    ``resolve_citations`` itself, because drafts, layout components and drawings have to be
+    read while the code is still set aside. Only the tests use this function. Here the code
+    is put back at once in its source form, not translated: ``<escape>`` tags are dropped,
+    and a ``<CodeBlock>`` gets blank lines around it. The marks around the web pictures are
+    turned into positions.
+
+    Args:
+        text: The reply as the export has it, untouched: the positions in ``meta`` count
+            from its start.
+        meta: The message's ``metadata``, which says what the markers stand for.
+        diagnostics: Collects the kinds of references that are not known yet.
+
+    Returns:
+        The text with encoded references, the pages they stand for, and the web pictures
+        with their places in the text.
+    """
     pieces = Pieces()
     block = resolve_citations(text, meta, diagnostics, pieces)
     text, pictures = take_pictures(expanded(block.text, pieces, as_source=True), pieces, "")
@@ -107,7 +156,39 @@ def render_text(text: str, meta: dict[str, Any], diagnostics: Diagnostics) -> Te
 def resolve_citations(
     text: str, meta: dict[str, Any], diagnostics: Diagnostics, pieces: Pieces
 ) -> TextBlock:
-    """Like :func:`render_text`, but the code and the web pictures stay in ``pieces``."""
+    """Replace the citation markers of a reply, and leave its code and pictures set aside.
+
+    The order of the steps is what makes this right:
+
+    1. The positions in the export (``content_references``, or in older messages
+       ``citations``) are used on the untouched text. They count characters from the start
+       of the reply, so removing even one character first would move every later one to the
+       wrong words.
+    2. Characters that could pass for a mark of ``literals`` are removed, and the markers
+       that no position covered are resolved by their own content.
+    3. The private-use characters that are left are removed, in code too. So are old source
+       marks right behind a code block, which would keep it open.
+    4. Code blocks and escaped text are set aside, so the later steps can't change them and
+       need no list of what counts as code. Inline code stays in its sentence, and
+       ``map_prose`` steps around it.
+    5. ``<Cite>`` tags and leftover placeholders in ordinary text are dealt with, then
+       repeated references and extra blank lines.
+
+    Pages that only the "Sources" list under the reply names are added in a last line. A
+    field of ``meta`` that is missing or has an unexpected type is skipped, never an error.
+
+    Args:
+        text: The reply as the export has it, untouched.
+        meta: The message's ``metadata``.
+        diagnostics: Collects the kinds of references that are not known yet.
+        pieces: Receives the code, the escaped text and the web pictures. The text only has
+            marks for them, so the caller has to put them back with the same object.
+
+    Returns:
+        The text with marks and encoded references, and the pages they stand for. Its
+        ``pictures`` are empty: ``take_pictures`` finds them at the end, when nothing moves
+        any more.
+    """
     if not text:
         return TextBlock(text)
     sources = _Sources()
@@ -122,18 +203,23 @@ def resolve_citations(
     else:
         footnote = []
 
+    # Older messages have this instead of the references above. These positions fit only as
+    # long as nothing was replaced before, so a message with both would not come out right.
     legacy = meta.get("citations")
     if isinstance(legacy, list) and legacy:
         text = _apply_spans(text, _legacy_spans(text, legacy, sources))
 
+    # Only now may characters go: nothing below counts from the start of the reply.
     text = _without_highlights(without_strays(text))
     if _OPEN in text:
         lookup = _search_result_lookup(meta)
         products = _product_lookup(refs if isinstance(refs, list) else [])
         text = _MARKER_RE.sub(lambda m: _render_marker(m, lookup, products, sources), text)
 
-    # A private-use character is never part of code. All that comes after this is about
-    # ordinary text only.
+    # A reader has no use for ChatGPT's private-use characters, in code either, so these go
+    # everywhere. An old placeholder right behind a closing fence would keep the code block
+    # open to the end of the reply, so it has to go before the code is looked for. What
+    # comes after this leaves code blocks alone.
     text = without_marks_after_code(_PUA_RE.sub("", text))
     text = hold_literals(text, pieces)
 
@@ -141,12 +227,19 @@ def resolve_citations(
         lookup = _search_result_lookup(meta)
 
         def cite(match: re.Match[str]) -> str:
+            """Turn one ``<Cite>`` tag into references to the pages it names.
+
+            The tag stays as it is if none of its tokens is known.
+            """
             tokens = _TOKEN_RE.findall(match[1])
             # An unresolved tag stays, and is dropped with the rest of the layout.
+            # ``pages_found`` then lists the reply's pages, so they are not lost.
             return sources.marker([lookup[t] for t in tokens if t in lookup]) or match[0]
 
         text = map_prose(text, lambda segment: _CITE_TAG_RE.sub(cite, segment))
 
+    # What no reference explained. In code, the same characters are what the reply is about,
+    # and ``map_prose`` leaves them alone.
     text = map_prose(text, lambda s: _BARE_CITE_RE.sub("", _LEGACY_PLACEHOLDER_RE.sub("", s)))
     text = _tidy_blank_lines(_collapse_repeats(text))
     if uncited := [f for f in footnote if not sources.known(f)]:
@@ -155,14 +248,30 @@ def resolve_citations(
 
 
 def pages_found(text: str, meta: dict[str, Any]) -> tuple[Source, ...]:
-    """The pages of a reply whose ``<Cite>`` tags can't be matched to one of them.
+    """List the pages of a reply whose ``<Cite>`` tags can't be matched to one of them.
 
-    The 2026 export lists the pages a reply's search found, but no longer says which one
-    a tag such as ``turn0search3`` means.
+    The 2026 export lists the pages a reply's search found, but no longer says which one a
+    tag such as ``turn0search3`` means. A footnote at the wrong sentence would be worse than
+    none, so the reply gets one folded list of all its pages instead.
+
+    There is a list only if at least one tag outside code names a token that can't be looked
+    up. If all of them can, the reply has footnotes already.
+
+    Args:
+        text: The reply as the export has it, with its tags.
+        meta: The message's ``metadata``, with its ``search_result_groups``.
+
+    Returns:
+        The pages with an address, each once, in the order the search found them. Empty if
+        no list is needed or there are none.
     """
     tags: list[str] = []
     if "<Cite" in text:
+        # A tag shown as an example in a code block cites nothing. The pieces are thrown
+        # away, since only the tags are wanted here.
         text = hold_literals(without_strays(text), Pieces())
+        # ``map_prose`` is used only to visit the text outside inline code. ``extend``
+        # returns None, so ``or`` hands the segment back unchanged.
         map_prose(text, lambda prose: tags.extend(_CITE_TAG_RE.findall(prose)) or prose)
     lookup = _search_result_lookup(meta) if tags else {}
     if not any(token not in lookup for tag in tags for token in _TOKEN_RE.findall(tag)):
@@ -193,19 +302,63 @@ def _apply_spans(text: str, spans: list[tuple[int, int, str]]) -> str:
 
 
 def _without_highlights(text: str) -> str:
-    """The text without the two characters that only mark a part of it."""
+    """Remove the two characters that ChatGPT puts around a highlighted part of a text.
+
+    They sit inside other markers too, such as the name of an entity, and would keep a
+    marker from being recognized. What they surround is ordinary text and stays.
+
+    Args:
+        text: Any part of a reply.
+
+    Returns:
+        The same text without them.
+    """
     return text.replace("\ue203", "").replace("\ue204", "")
 
 
 def _is_quoted(text: str, span: tuple[int, int], code: LiteralRanges) -> bool:
-    """Whether the span is ordinary text in code. A marker there is no part of the code."""
+    """Tell whether a span is ordinary text inside code, which must not be replaced.
+
+    A reference that has lost its position is found by its words, and the same words can
+    stand in a code example. A real marker is different: a reader has no use for it in code
+    either, so one that ended up there is still replaced.
+
+    Args:
+        text: The reply that the span belongs to.
+        span: Where it starts and where it ends, the end not included.
+        code: The code and escaped parts of the same text.
+
+    Returns:
+        True if the span starts in code and has no character of a marker in it.
+    """
     return span[0] in code and not _ANY_MARKER_RE.search(text, *span)
 
 
 def _locate(
     text: str, start: Any, end: Any, matched: str | None, taken: set[int], code: LiteralRanges
 ) -> tuple[int, int] | None:
-    """Find a reference's span, tolerating code-point vs UTF-16 index units."""
+    """Find the span of a reference, whatever unit its positions are counted in.
+
+    ChatGPT's page counts in UTF-16 units, where an emoji is two, and Python counts it as
+    one. Exports have had both. So the positions are tried as Python's own first and as
+    UTF-16 after that, and count only if the text there is the one the reference says, or if
+    it says none.
+
+    If neither fits, the text is searched for. The first place counts where no earlier
+    reference that was replaced starts, and that is not an ordinary word in code: two
+    references with the same text belong to two places, in their order.
+
+    Args:
+        text: The untouched reply.
+        start: The position in the export, of any type, since the export is not trusted.
+        end: The position just after the span, likewise.
+        matched: What the reference says stands there, or None if it doesn't say.
+        taken: Where the spans of earlier references start, if they got a replacement.
+        code: The code and escaped parts of the text.
+
+    Returns:
+        Where the span starts and ends in Python's units, or None if it isn't there.
+    """
     if isinstance(start, int) and isinstance(end, int) and 0 <= start <= end:
         if (matched is None or text[start:end] == matched) and end <= len(text):
             return start, end
@@ -242,6 +395,24 @@ def _utf16_to_codepoints(text: str, index: int) -> int | None:
 def _content_reference_spans(
     text: str, refs: list[Any], sources: _Sources, diagnostics: Diagnostics, pieces: Pieces
 ) -> list[tuple[int, int, str]]:
+    """Find every reference with a position or a text, and what goes in its place.
+
+    All positions belong to the same untouched text, so nothing is replaced here. The caller
+    applies the spans together, from the last to the first.
+
+    A picture reference without either is left for ``_place_pictures``.
+
+    Args:
+        text: The untouched reply.
+        refs: The message's ``content_references``, of any shape.
+        sources: Receives the pages that are cited.
+        diagnostics: Collects the kinds that are not known.
+        pieces: Receives the lists of web pictures.
+
+    Returns:
+        Start, end and replacement for each that was found and has a replacement, in the
+        order of the export.
+    """
     code = LiteralRanges(text)
     spans: list[tuple[int, int, str]] = []
     taken: set[int] = set()
@@ -267,6 +438,26 @@ def _content_reference_spans(
 def _content_reference_replacement(
     ref: dict[str, Any], span: str, sources: _Sources, diagnostics: Diagnostics, pieces: Pieces
 ) -> str | None:
+    """Decide what one reference becomes in the note.
+
+    What a reader would miss is kept: pages become footnotes, pictures and charts become
+    links and tables, and names become words. What only controls ChatGPT's page becomes
+    nothing. A kind that isn't known is reported, so that a new kind shows up in the
+    summary, and then its ``alt`` is used if that is text, even empty, and otherwise its
+    links. A widget that isn't known has only its ``alt``.
+
+    Args:
+        ref: One entry of ``content_references``.
+        span: The text it stands for.
+        sources: Receives the pages that are cited.
+        diagnostics: Collects the kinds that are not known.
+        pieces: Receives the lists of web pictures.
+
+    Returns:
+        The replacement, which can be empty. None means that the span stays as it is for
+        now: the text there is already right, the marker itself says more and is resolved in
+        the next pass, or a kind that isn't known has neither ``alt`` nor links.
+    """
     raw_kind = ref.get("type")
     kind = raw_kind if isinstance(raw_kind, str) else ""
     if kind in _DROP_TYPES:
@@ -305,6 +496,21 @@ def _content_reference_replacement(
 
 
 def _sources_from_items(ref: dict[str, Any]) -> list[Source]:
+    """Collect the pages that a reference names, from whichever field has them.
+
+    The export has used several fields for this. Of ``items``, ``sources`` and
+    ``fallback_items``, the first that holds a dictionary is used, even if that has neither
+    address nor title. If none does, the reference itself may be the page. If no page has
+    come out of all this, the plain addresses in ``safe_urls`` are used, which some product
+    references have.
+
+    Args:
+        ref: One entry of ``content_references``.
+
+    Returns:
+        The pages with an address or a title, each followed by the ones that support it.
+        Repeated pages stay in the list: ``_Sources`` gives them one number.
+    """
     found: list[Source] = []
     for key in ("items", "sources", "fallback_items"):
         items = ref.get(key)
@@ -344,8 +550,20 @@ def _footnote_sources(refs: list[Any]) -> list[Source]:
 def _place_pictures(text: str, refs: list[Any], pieces: Pieces) -> str:
     """Put the picture lists that don't say where they belong at the text's picture markers.
 
-    The 2026 export gives no position for them, but has as many as there are markers, in
-    the same order. With any other number, none is placed.
+    The 2026 export gives no position for them, but normally has as many as there are
+    markers, in the same order. With any other number none is placed: a list at the wrong
+    place would show pictures of something else.
+
+    This runs after the spans were applied, so the markers of lists that did have a position
+    are already gone and are not counted.
+
+    Args:
+        text: The reply after its spans were replaced.
+        refs: The message's ``content_references``.
+        pieces: Receives the lists that are placed.
+
+    Returns:
+        The text with the lists in it, or unchanged if the numbers differ.
     """
     lists = [
         ref
@@ -363,12 +581,37 @@ def _place_pictures(text: str, refs: list[Any], pieces: Pieces) -> str:
 
 
 def _image_links(ref: dict[str, Any], pieces: Pieces) -> str:
-    """Image search results become links to the pages they come from."""
+    """Turn a list of web pictures into links to their pages, or to the pictures themselves.
+
+    A picture is linked itself if no page is known. The links are what the note shows if the
+    pictures are not wanted or can't be had. They stand between marks, so that the renderer
+    knows this exact place later and never has to search for the same words.
+
+    Args:
+        ref: A reference to a list of pictures.
+        pieces: Receives the pictures and the place of their links.
+
+    Returns:
+        The marked links in a paragraph of their own, or nothing if no picture has an
+        address.
+    """
     group = _picture_group(ref)
     return f"\n\n{pieces.named(group)}\n\n" if group.pictures else ""
 
 
 def _picture_group(ref: dict[str, Any]) -> PictureGroup:
+    """Read the pictures of a reference, with what is needed to show or download them.
+
+    Each is linked to its page, or else to itself; one without an address is left out.
+    ``key``, which names the saved file, is OpenAI's address if there is one, else the
+    linked one.
+
+    Args:
+        ref: A reference to a list of pictures, whose ``images`` can have any shape.
+
+    Returns:
+        The pictures in their order, and the list of links that stands for them in the text.
+    """
     images = ref.get("images")
     pictures: list[WebPicture] = []
     for entry in images if isinstance(images, list) else ():
@@ -389,7 +632,22 @@ def _picture_group(ref: dict[str, Any]) -> PictureGroup:
 def _chart_columns(
     chart: dict[str, Any], rows: list[dict[str, Any]]
 ) -> tuple[str, list[dict[str, Any]]]:
-    """What a chart's rows are named by, and its columns of values; empty without any data."""
+    """Find what names a chart's rows, and which of its columns hold values.
+
+    A line or bar chart says so with ``xKey`` and ``series``. A pie chart uses ``nameKey``
+    and ``valueKey`` instead. If these don't name a row key and at least one column that the
+    data has, every key becomes a column, the first one as the name of the row: a table with
+    a column too many is better than one that lost some.
+
+    Args:
+        chart: The chart's settings.
+        rows: Its data, one dictionary for each row.
+
+    Returns:
+        The key of the first column and the other columns, each with at least a ``dataKey``.
+        The key is empty if there is no data, and then no table can be made.
+    """
+    # All keys of all rows, each once and in order: a row may lack a value that others have.
     keys = list(dict.fromkeys(key for row in rows for key in row if isinstance(key, str)))
     series = chart.get("series")
     columns = [
@@ -397,10 +655,11 @@ def _chart_columns(
         for s in (series if isinstance(series, list) else ())
         if isinstance(s, dict) and isinstance(s.get("dataKey"), str)
     ]
-    # A pie names its slices and their sizes by other keys, and may do so only there.
+    # A pie gives the key of its values here, and may have no ``series``.
     size = chart.get("valueKey")
     if size in keys and all(c["dataKey"] != size for c in columns):
         columns.append({"dataKey": size})
+    # The first of the two settings that names a key the data really has.
     x_key = next((k for name in ("xKey", "nameKey") if (k := chart.get(name)) in keys), None)
     if x_key is not None and any(c["dataKey"] in keys for c in columns):
         return x_key, columns
@@ -409,7 +668,19 @@ def _chart_columns(
 
 
 def chart_table(chart: Any) -> str:
-    """A chart widget becomes its description and a table of its data."""
+    """Turn a chart into its description and a Markdown table of its data.
+
+    A note can't show ChatGPT's charts, but the numbers are what makes them worth keeping.
+    The table shows them the way the chart did, with "$" or "%", if the export has the
+    formatted values or says what goes before and after them.
+
+    Args:
+        chart: What the export or a tag says about the chart, of any type.
+
+    Returns:
+        The description and the table with blank lines around them. Empty if there is no
+        data that can be read, so that a caller can show something else instead.
+    """
     if not isinstance(chart, dict) or not isinstance(data := chart.get("data"), list):
         return ""
     rows = [d for d in data if isinstance(d, dict)]
@@ -420,9 +691,18 @@ def chart_table(chart: Any) -> str:
     formatted = formatted if isinstance(formatted, list) else []
 
     def cell(value: Any) -> str:
+        """Write one value on a single line with its pipes escaped.
+
+        A line break or a pipe would end the cell. None gives an empty cell.
+        """
         return "" if value is None else " ".join(str(value).split()).replace("|", "\\|")
 
     def value(index: int, column: dict[str, Any]) -> Any:
+        """Find how the chart showed the value of a row in a column.
+
+        That is the text that the export formatted, else the plain value with the column's
+        prefix and suffix, or None if the row has no such value.
+        """
         shown = formatted[index] if index < len(formatted) else None
         if isinstance(shown, dict) and shown.get(column["dataKey"]) is not None:
             return shown[column["dataKey"]]
@@ -451,7 +731,19 @@ def _link_text(text: str) -> str:
 
 
 def _source(item: dict[str, Any]) -> Source:
+    """Read one search result as a source.
+
+    Args:
+        item: An entry of the export, of which any field can be missing or have another
+            type.
+
+    Returns:
+        The source. Its address is None unless it is a web address, so it can always be
+        linked.
+    """
+
     def text(key: str) -> str | None:
+        """Read a field that should be text: trimmed, or None if it is empty, missing or no text."""
         value = item.get(key)
         return value.strip() or None if isinstance(value, str) else None
 
@@ -463,10 +755,23 @@ def _source(item: dict[str, Any]) -> Source:
 
 
 def clean_url(url: str | None) -> str | None:
-    """A web address without ChatGPT's tracking parameter, or None for anything else."""
+    """Return a web address without ChatGPT's tracking parameter, or None for anything else.
+
+    ChatGPT adds ``utm_source=chatgpt.com`` to the links it cites. It says where the reader
+    came from and nothing about the page. That parameter goes, with what separated it from
+    the others, and so does a "?" or "&" at the very end. It is not found if a "#" follows
+    it.
+
+    Args:
+        url: An address from the export or from a tag.
+
+    Returns:
+        The address, or None if it is empty or doesn't start with ``http://`` or
+        ``https://``. That keeps addresses such as ``javascript:`` out of the note's links.
+    """
     if not url or not url.startswith(("http://", "https://")):
         return None
-    # Drop the tracking parameter ChatGPT appends to every cited link.
+    # Drop the parameter, and keep the "?" or "&" before it only if another one follows.
     url = re.sub(
         r"([?&])utm_source=chatgpt\.com(&|$)",
         lambda m: m.group(1) if m.group(2) else "",
@@ -485,6 +790,22 @@ def _alt(ref: dict[str, Any]) -> str | None:
 
 
 def _legacy_spans(text: str, citations: list[Any], sources: _Sources) -> list[tuple[int, int, str]]:
+    """Find the spans of an older export's ``citations``, and the references for them.
+
+    Unlike ``content_references``, these say nothing about the text at their positions, so
+    they can't be checked or searched for. They are taken as Python's own, and not tried as
+    UTF-16 like in ``_locate``. One that is out of range or lies in ordinary code is
+    skipped.
+
+    Args:
+        text: The untouched reply.
+        citations: The message's ``citations``, of any shape.
+        sources: Receives the pages that are cited.
+
+    Returns:
+        Start, end and replacement for each. The replacement is empty for a source that has
+        neither address nor title, so the placeholder goes away all the same.
+    """
     code = LiteralRanges(text)
     spans: list[tuple[int, int, str]] = []
     for cit in citations:
@@ -533,6 +854,26 @@ def _render_marker(
     products: dict[str, dict[str, Any]],
     sources: _Sources,
 ) -> str:
+    """Turn one inline marker into what the note shows for it.
+
+    These are the markers that no reference in the export replaced. What they say themselves
+    is looked up in the search results and the products.
+
+    The payload of ``url`` and ``link`` has several parts. The first is the label, and the
+    last is an address or the token of a search result.
+
+    Args:
+        match: A match of ``_MARKER_RE``: the kind in group 1, the payload in group 2.
+        lookup: The search results by their tokens.
+        products: The details of products by their ids.
+        sources: Receives the pages that are cited.
+
+    Returns:
+        References for ``cite``, the name for ``entity``, a link for ``url`` and ``link``,
+        or only its label if there is no web address, and a list for ``products``. Nothing
+        for any other kind: those known so far stand for something that ChatGPT's page would
+        draw.
+    """
     kind = match.group(1)
     if kind == "products":
         return _product_list(match.group(2).lstrip(_SEP), products)
@@ -600,6 +941,18 @@ def _product_list(payload: str, products: dict[str, dict[str, Any]]) -> str:
 
 
 def _entity_name(span: str) -> str | None:
+    """Read the name from an entity marker.
+
+    The payload is JSON such as ``["city", "Paris", ...]``: a type, then the name.
+
+    Args:
+        span: The text with the marker in it.
+
+    Returns:
+        The name, or the first value if the second is missing or no text. If the payload
+        isn't JSON, its first part as it is. None if there is no entity marker or no name in
+        it.
+    """
     match = _MARKER_RE.search(_without_highlights(span))
     if not match or match.group(1) != "entity":
         return None

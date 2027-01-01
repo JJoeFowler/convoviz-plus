@@ -50,33 +50,66 @@ class Attachment:
 
 @dataclass(frozen=True, slots=True)
 class WebPicture:
-    """A picture from the web that a reply showed. The export has no copy of it."""
+    """A picture from the web that a reply showed. The export has no copy of it.
 
-    key: str  # tells it from every other picture of the conversation
+    Attributes:
+        key: Tells it from every other picture of the conversation. The name of the saved
+            file is made from it, so it should not differ from one export to the next.
+        title: What the picture shows, or what was searched for.
+        link: A Markdown link to the page it comes from. Empty if only the words of the
+            search are known; such a picture can only come from a saved chat.
+        address: OpenAI's own copy, if the export says where it is. The page's own picture
+            is never used, so that no other site is contacted.
+        several: Whether it may have been more than one, for a search that showed a group.
+    """
+
+    key: str
     title: str
-    link: str = ""  # Markdown link to the page it comes from
-    address: str | None = None  # the provider's own copy, if the export says where it is
-    several: bool = False  # it may have been more than one
+    link: str = ""
+    address: str | None = None
+    several: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class PictureGroup:
-    """Pictures shown together, and what the text of a block says where they were."""
+    """Pictures shown together, and what the text of a block says where they were.
+
+    The words stay in the text, so a note without the pictures is complete. If they are
+    there, the renderer puts them in place of the words, at exactly this position: other
+    words that look the same, such as in a code example, are left alone.
+
+    Attributes:
+        text: The words that stand for the pictures.
+        pictures: The pictures in their order, at least one.
+        start: Where ``text`` starts in the block's text.
+        in_table: Whether it is in a cell of a table, which has to stay on one line.
+    """
 
     text: str
     pictures: tuple[WebPicture, ...]
-    start: int = 0  # where ``text`` is in the block's text
-    in_table: bool = False  # in a cell of a table, which has to stay on one line
+    start: int = 0
+    in_table: bool = False
 
     @property
     def end(self) -> int:
-        """Just past ``text`` in the block's text."""
+        """Find where the block's text goes on after the words that stand for the pictures.
+
+        Returns:
+            The position just past them, counted like ``start``.
+        """
         return self.start + len(self.text)
 
 
 @dataclass(frozen=True, slots=True)
 class TextBlock:
-    """Markdown prose. May contain encoded citation markers (see ``CITE_OPEN``)."""
+    """Markdown prose. May contain encoded citation markers (see ``CITE_OPEN``).
+
+    Attributes:
+        text: The Markdown, with everything in it that the block says.
+        sources: The pages that the markers in the text stand for, by their numbers.
+        pictures: The web pictures in the text, from its start to its end, so that they can
+            be put in one after the other.
+    """
 
     text: str
     sources: tuple[Source, ...] = ()
@@ -85,7 +118,13 @@ class TextBlock:
 
 @dataclass(frozen=True, slots=True)
 class ReasoningBlock:
-    """The model's visible reasoning summary ("Thought for 12s")."""
+    """The model's visible reasoning summary ("Thought for 12s").
+
+    Attributes:
+        text: What was said in the panel, without references. It can be empty.
+        title: What the panel says when it is closed, if the export has that.
+        pictures: The web pictures in the text, as in a :class:`TextBlock`.
+    """
 
     text: str
     title: str | None = None
@@ -157,7 +196,13 @@ class DocumentBlock:
 class DrawingBlock:
     """A drawing the assistant made inside its reply.
 
-    ``svg`` is None when it can't be saved as a picture: ``source`` is shown instead.
+    ``svg`` is None when it can't be saved as a picture: ``source`` is shown instead. So
+    every drawing leaves something in the note.
+
+    Attributes:
+        source: The drawing as the reply wrote it, a template and not yet SVG.
+        svg: The finished picture, checked to be safe to open.
+        caption: The words below it, or nothing.
     """
 
     source: str
@@ -167,7 +212,14 @@ class DrawingBlock:
 
 @dataclass(frozen=True, slots=True)
 class PagesBlock:
-    """Web pages found for a reply, when it isn't known which one says what."""
+    """Web pages found for a reply, when it isn't known which one says what.
+
+    They are listed after the reply instead of as footnotes, which would claim that a page
+    belongs to a certain sentence.
+
+    Attributes:
+        pages: The pages, each with an address and only once.
+    """
 
     pages: tuple[Source, ...]
 

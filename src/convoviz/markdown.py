@@ -66,25 +66,44 @@ def close_fences(text: str) -> str:
 _INLINE_CODE_RE = re.compile(r"(`+)(.+?)(?<!`)\1(?!`)", re.DOTALL)
 
 
-# What may come before anything on its line: the marks of the lists and quotes it's in.
+# What may come before anything on its line: the marks of the lists and quotes it's in, in
+# any order and number. It always matches, if only the empty text at the start.
 LIST_MARKS_RE = re.compile(r"[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+|>[ \t]*)*")
 
 
 # The line below the head of a table. There is no other sign of a table without outer pipes.
+# ``*+`` keeps a long line of dashes or spaces from being tried in many ways.
 _TABLE_LINE_RE = re.compile(
     r"[ \t>]*+\|?(?:[ \t]*+:?-+:?[ \t]*+\|)+(?:[ \t]*+:?-+:?)?[ \t]*+\|?\s*"
 )
 
 
-# A line that ends a table without an empty one: a heading, a list or a code block.
+# A line that ends a table without an empty one: a heading, a list or a code block. After
+# one of these, a line that has pipes in it is not a row any more.
 _NO_ROW_RE = re.compile(r"[ \t>]*+(?:#{1,6}[ \t]|[-*+][ \t]|\d{1,9}[.)][ \t]|```|~~~)")
-_MAX_ROWS = 1_000  # of a table without outer pipes
+# Far more than such a table has. The search for its head stops there, so that it can't read
+# a long text for every picture.
+_MAX_ROWS = 1_000
 
 
 def is_in_table(before: str, after: str) -> bool:
-    """Whether what stands between ``before`` and ``after`` is in a row of a table.
+    """Tell whether what stands between two texts is in a row of a table.
 
-    What is alone on its line isn't: it was meant to be below the table.
+    This decides whether pictures have to stay on one line. A row that starts with a pipe is
+    easy to tell. Markdown also has tables without outer pipes, where a row is any line
+    below the line of dashes, so the lines above are read upward until that one is found or
+    something ends the table, but at most ``_MAX_ROWS`` of them.
+
+    What is alone on its line isn't in the table: it was meant to be below it. Markdown
+    would still take it for a row, so the caller gives it a paragraph of its own.
+
+    Args:
+        before: The text before the place in question, at least from its last empty line on.
+        after: The text after it, at least to the end of the next line.
+
+    Returns:
+        True if it is in a row. Also in the head of a table, which is known by the line of
+        dashes below it.
     """
     *above, line = before.rsplit("\n", 1)
     if line.lstrip().startswith("|"):
@@ -92,9 +111,12 @@ def is_in_table(before: str, after: str) -> bool:
     rest, _, below = after.partition("\n")
     if not (line + rest).strip(" \t\r>"):
         return False
+    # The place is in the head, if there is a pipe on its line and the dashes come next.
     if "|" in line + rest and _TABLE_LINE_RE.fullmatch(below.partition("\n")[0]):
         return True
     # Every line from there down to this one is a row, up to the first empty one.
+    # ``end`` is where the line above the current one ends; 0 means that there is nothing to
+    # look at.
     end = len(above[0]) if above and not _NO_ROW_RE.match(line) else 0
     for _ in range(_MAX_ROWS):
         if end <= 0:
@@ -140,14 +162,23 @@ def map_prose(text: str, *transforms: Callable[[str], str]) -> str:
     return "".join(out)
 
 
-# A pipe that isn't escaped: the backslashes before it, if any, escape each other.
+# A pipe that isn't escaped: the backslashes before it, if any, escape each other. Group 1
+# keeps them.
 _BARE_PIPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\|")
 
 
 def pipes_escaped(text: str) -> str:
-    """The text for a cell of a table, where a pipe would start the next cell.
+    """Escape a text for a cell of a table, where a pipe would start the next cell.
 
-    In code a backslash is part of the code, so there every pipe gets one more.
+    In ordinary text, a pipe that has a backslash already stays as it is. In code a
+    backslash is part of the code, so there every pipe gets one more, which the table takes
+    away again.
+
+    Args:
+        text: What is in the cell, on one line.
+
+    Returns:
+        The text with every pipe safe, and formulas with double lines still correct.
     """
     out: list[str] = []
     position = 0
@@ -160,8 +191,18 @@ def pipes_escaped(text: str) -> str:
 
 
 def _prose_pipes_escaped(text: str) -> str:
+    r"""Escape the pipes of a text that has no inline code in it.
+
+    Args:
+        text: A part of a cell between two pieces of code.
+
+    Returns:
+        The text with a backslash before each pipe that had none. In math, a double line is
+        ``\Vert`` instead.
+    """
     # In math, a pipe with a backslash is a double line. The table would take the backslash
-    # away, and leave a single one.
+    # away, and leave a single one. ``\Vert`` is the same sign without a pipe. The space
+    # after it keeps it apart from a letter that follows.
     for math in (_INLINE_MATH_RE, _DISPLAY_MATH_RE, _DOLLARS_RE, _DOLLAR_RE):
         text = math.sub(lambda m: _DOUBLE_LINE_RE.sub(r"\1\\Vert ", m[0]), text)
     return _BARE_PIPE_RE.sub(r"\1\\|", text)
@@ -169,10 +210,12 @@ def _prose_pipes_escaped(text: str) -> str:
 
 _DISPLAY_MATH_RE = re.compile(r"\\\[(.+?)\\\]", re.DOTALL)
 _INLINE_MATH_RE = re.compile(r"\\\((.+?)\\\)", re.DOTALL)
+# Math between double dollars, on one line.
 _DOLLARS_RE = re.compile(r"(?<![\\$])\$\$(?:\\.|[^\\$\n])+\$\$(?!\$)")
 # Between single dollars it is math only without a space at either end, and never with a digit
 # or a word right outside or a digit first: "$5 or $6" and "US$5" are about money.
 _DOLLAR_RE = re.compile(r"(?<![\\$\w])\$(?![\s$\d])(?:\\.|[^\\$\n])+(?<!\s)\$(?![\w$])")
+# A pipe with a backslash that isn't itself escaped. Group 1 keeps the pairs before it.
 _DOUBLE_LINE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\\|")
 
 
@@ -249,9 +292,17 @@ def escape_inline(text: str) -> str:
 
 
 def escape_words(text: str) -> str:
-    """Like :func:`escape_inline`, for words in text that the renderer still changes.
+    """Escape words for text that the renderer still changes.
 
-    :func:`math_to_dollars` would take brackets with a backslash for math, so these are
-    entities instead.
+    This is ``escape_inline`` with one difference. ``math_to_dollars`` would take square
+    brackets with a backslash for math, so a picture's title such as "[red]" became a
+    formula. These are written as entities instead.
+
+    Args:
+        text: Words from an attribute, such as a title.
+
+    Returns:
+        The words on one line, with the signs escaped that ``escape_inline`` knows, and
+        without brackets that look like math.
     """
     return escape_inline(text).replace(r"\[", "&#91;").replace(r"\]", "&#93;")

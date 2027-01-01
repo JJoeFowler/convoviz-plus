@@ -565,10 +565,19 @@ def test_outdated_files_are_kept_when_edited_or_not_in_this_export(tmp_path: Pat
     assert report.removed_files == 0
 
 
+# A drawing with a place for its width, so that two versions of it are two files.
 _DRAWING = '<svg viewBox="0 0 9 9"><rect width="{}" height="9"/></svg>'
 
 
 def _drawn(width: int | None) -> dict:
+    """Make a chat with a drawing, which can change from one export to the next.
+
+    Args:
+        width: The width of what is drawn. None leaves the drawing out.
+
+    Returns:
+        The raw conversation. Its id and title are always the same.
+    """
     b = ConversationBuilder(title="Drawn", conversation_id="1a2b3c4d-0000-4000-8000-000000000001")
     b.user("draw")
     drawing = "" if width is None else _DRAWING.format(width)
@@ -577,28 +586,52 @@ def _drawn(width: int | None) -> dict:
 
 
 def _drawings(out: Path) -> list[Path]:
+    """Find every saved drawing in the archive.
+
+    Args:
+        out: The root of the archive.
+
+    Returns:
+        Their paths in a fixed order, so that two lists can be compared.
+    """
     return sorted(out.rglob("drawings/*.svg"))
 
 
 def test_an_edited_note_keeps_its_drawings(run) -> None:
+    """A note that the user edited stays, and still shows its first drawings.
+
+    The files were once given up before it was known that the note would be kept. They were
+    deleted at the end of the run, and the note had a broken picture.
+    """
+    # Arrange: a note with one drawing, which the user then changed.
     _, out = run([_drawn(1)])
     (note,) = (out / "conversations").rglob("*.md")
     (drawing,) = _drawings(out)
     note.write_text(note.read_text(encoding="utf-8") + "mine\n", encoding="utf-8")
 
-    # In another layout the note would be elsewhere, but it stays, and so must its drawing.
+    # Act and Assert: in another layout the note would be elsewhere, but it stays, and so
+    # must its drawing.
     run([_drawn(1)], layout="month")
     assert note.exists()
     assert _drawings(out) == [drawing]
 
-    # The note still shows the first drawing when the reply has another.
+    # Act and Assert: the reply now has another drawing, and the note still shows the first
+    # one. No drawing is saved where the note would have been.
     run([_drawn(2)], layout="month")
     assert drawing in _drawings(out)
     assert {path.parent for path in _drawings(out)} == {drawing.parent}
 
 
+# Arrange: a later export in which the reply has another drawing, and one in which it has
+# none.
 @pytest.mark.parametrize("later", [2, None], ids=["changed", "removed"])
 def test_an_edited_note_keeps_a_drawing_that_a_later_export_lacks(run, later: int | None) -> None:
+    """What a newer export lacks can still be on show in an edited note.
+
+    This also checks the other direction: once the note is replaced, the old drawing goes.
+    Otherwise keeping every file forever would pass the test.
+    """
+    # Arrange: a note with one drawing, which the user then changed.
     _, out = run([_drawn(1)])
     (note,) = (out / "conversations").rglob("*.md")
     (drawing,) = _drawings(out)
@@ -606,41 +639,81 @@ def test_an_edited_note_keeps_a_drawing_that_a_later_export_lacks(run, later: in
     edited = note.read_text(encoding="utf-8") + "mine\n"
     note.write_text(edited, encoding="utf-8")
 
+    # Act: run again with the later export.
     report, _ = run([_drawn(later)])
+    # Assert: the note was reported as kept, and neither it nor its drawing changed.
     assert report.kept_edits == [note.relative_to(out).as_posix()]
     assert note.read_text(encoding="utf-8") == edited
     assert drawing.read_bytes() == source  # the edited note still shows it
 
-    # Once the note is replaced, nothing shows the old drawing any more.
+    # Act and Assert: with ``force`` the note is replaced, and nothing shows the old drawing
+    # any more.
     run([_drawn(later)], force=True)
     assert not drawing.exists()
 
 
 def test_a_note_that_cannot_be_written_keeps_its_drawings(run, monkeypatch) -> None:
+    """If the new note can't be written, the old one is still what the user has.
+
+    Another program can have it locked. The old drawings were given up before that was
+    known, so the old note lost them although nothing had replaced it.
+    """
+    # Arrange: a note with one drawing.
     _, out = run([_drawn(1)])
     (note,) = (out / "conversations").rglob("*.md")
     (drawing,) = _drawings(out)
+    # Arrange: only the note is locked. The new drawing can be written, so the run gets as
+    # far as it can before it fails.
     write = writer_module._atomic_write
 
     def locked(path: Path, data: bytes) -> None:
+        """Refuse to write a note, as Windows does while another program has it open.
+
+        Args:
+            path: Where it should go.
+            data: Its content.
+
+        Raises:
+            PermissionError: For every note.
+        """
         if path.suffix == ".md" and "conversations" in path.parts:
             raise PermissionError("locked")
         write(path, data)
 
+    # Act: the new layout would move the note and its drawing.
     monkeypatch.setattr(writer_module, "_atomic_write", locked)
     run([_drawn(1)], layout="month")
+    # Assert: both are still where they were.
     assert note.exists()
     assert drawing.exists()
 
+    # Act: run again without the lock.
     monkeypatch.undo()
     run([_drawn(1)], layout="month")
+    # Assert: this time both were moved. So the first attempt wasn't recorded as done, and
+    # no copy stays behind.
     assert not note.exists()
-    assert not drawing.exists()  # both were moved
+    assert not drawing.exists()
     assert len(_drawings(out)) == 1
 
 
 def test_a_document_renamed_only_in_case_is_kept_and_updated(run) -> None:
+    """A document whose name changes only in its case is still the same document.
+
+    On Windows and macOS the new name leads to the old file. That was taken for a leftover
+    and deleted, so the note linked to nothing.
+    """
+
     def canvas(name: str, code: str) -> dict:
+        """Make a chat with one Canvas document.
+
+        Args:
+            name: The name of the document.
+            code: Its content.
+
+        Returns:
+            The raw conversation, always with the same id.
+        """
         builder = ConversationBuilder(conversation_id="1a2b3c4d-0000-4000-8000-000000000001")
         builder.user("write a tool")
         document = json.dumps({"name": name, "type": "code/python", "content": code})
@@ -648,9 +721,14 @@ def test_a_document_renamed_only_in_case_is_kept_and_updated(run) -> None:
         builder.add("assistant", content, recipient="canmore.create_textdoc")
         return builder.build()
 
+    # Arrange: the document under its first name.
     run([canvas("Tool", "a = 1")])
+    # Act: the new name first with the same content and then with another one. These take
+    # two ways in the code: a file that is right already, and one to be written.
     for code in ("a = 1", "a = 2"):
         report, out = run([canvas("tool", code)])
+        # Assert: one file, with the new name and the right content. It wasn't mistaken for
+        # a file of the user, which would have been left alone and reported.
         (saved,) = (out / "canvas").iterdir()
         assert saved.name.startswith("tool")
         assert saved.read_text(encoding="utf-8") == f"{code}\n"
@@ -658,53 +736,113 @@ def test_a_document_renamed_only_in_case_is_kept_and_updated(run) -> None:
 
 
 def test_a_file_of_another_owner_is_not_taken_over(tmp_path: Path) -> None:
+    """The archive can have the only copy of a deleted project's documents.
+
+    A new project with the same name was once given the same folder, and its documents were
+    written over the old ones. The two aren't in the same export, so no clash was seen.
+    """
+
     def project(number: int, name: str, text: str) -> Project:
+        """Make a project with one document.
+
+        Args:
+            number: A digit, from which the id is made.
+            name: The name of the project.
+            text: What is in the document. Its name is always the same.
+
+        Returns:
+            The project.
+        """
         return Project(f"{number}" * 8, name, docs=(ProjectDoc("spec.txt", text),))
 
+    # Arrange: the first project is in the archive.
     out = tmp_path / "out"
     _write_claude(out, [], [project(1, "Work", "the only copy")])
+    # Act: exports with only the second one, whose name differs in its case and then not at
+    # all. "work" is the same folder as "Work" on Windows, and another one on Linux.
     for name in ("work", "Work"):
         _write_claude(out, [], [project(2, name, "another")])
+        # Assert: the text of the first is still in some file. Where the second one went is
+        # left open.
         texts = {p.read_text(encoding="utf-8").strip() for p in out.rglob("spec*.txt")}
         assert "the only copy" in texts
 
 
+# Arrange: a plain name, one that ends like a note, and one with a dot, from which a
+# careless cut would take the end.
 @pytest.mark.parametrize("name", ["Work", "Work.md", "v1.2"])
 def test_the_documents_of_an_archived_project_are_kept_without_its_note(
     tmp_path: Path, name: str
 ) -> None:
+    """A folder with documents keeps the name, even if its note is gone.
+
+    The user may have deleted only the note. The name then looked free, and the documents
+    were overwritten.
+    """
+
     def project(identity: str, text: str) -> Project:
+        """Make a project with one document.
+
+        Args:
+            identity: The id of the project.
+            text: What is in the document.
+
+        Returns:
+            The project, with the name of this case.
+        """
         return Project(identity, name, docs=(ProjectDoc("spec.txt", text),))
 
+    # Arrange: a project in the archive, of which only the folder is left.
     out = tmp_path / "out"
     _write_claude(out, [], [project("1" * 8, "the only copy")])
     (out / f"projects/{name}.md").unlink()
+    # Act: another project with the same name.
     _write_claude(out, [], [project("2" * 8, "another")])
+    # Assert: the old document is unchanged, and the new one is in a folder with a part of
+    # its own id.
     documents = out / "projects"
     assert (documents / name / "spec.txt").read_text(encoding="utf-8") == "the only copy\n"
     made = documents / f"{name} (22222222)" / "spec.txt"
     assert made.read_text(encoding="utf-8") == "another\n"
 
 
+# Arrange: both projects in one export, or one after the other. The first is seen by looking
+# at the export, the second only by looking at the disk.
 @pytest.mark.parametrize("together", [True, False])
 def test_a_project_is_not_called_like_the_note_of_another(
     tmp_path: Path, *, together: bool
 ) -> None:
+    """The folder of "plan.md" would be exactly where the note of "plan" is.
+
+    One is a file and the other a folder, so the run stopped with an error.
+    """
+    # Arrange: two such projects, each with a document that has its name as the text.
     first, second = (
         Project(str(n) * 8, name, docs=(ProjectDoc("spec.txt", name),))
         for n, name in enumerate(["plan", "plan.md"])
     )
     out = tmp_path / "out"
+    # Act
     _write_claude(out, [], [first])
     _write_claude(out, [], [first, second] if together else [second])
+    # Assert: both documents are there.
     texts = {p.read_text(encoding="utf-8").strip() for p in out.rglob("spec.txt")}
     assert texts == {"plan", "plan.md"}
 
 
 def test_the_name_made_for_a_project_is_not_taken_either() -> None:
+    """A name that convoviz makes up can be a real name as well.
+
+    Adding a part of the id was once taken as enough. A project that is really called "Work
+    (22222222)" could then lose its files.
+    """
+    # Arrange: two projects with one name, and a third whose real name is what the second
+    # would get, in another case. What the first would get is taken on the disk.
     first, second = (Project(f"{n * 8}-{n}", "Work") for n in "12")
     literal = Project("3", "work (22222222)")
+    # Act: choose the names. The order isn't that of the ids, which must not matter.
     paths = project_paths([literal, second, first], ["Work (11111111)"])
+    # Assert: each has a path of its own, and the real name went to the project that has it.
     assert {path: project.id for path, project in paths.items()} == {
         "projects/Work (11111111) (2).md": first.id,
         "projects/Work (22222222) (2).md": second.id,

@@ -17,6 +17,7 @@ _SANDBOX_LINK_RE = re.compile(r"\[([^\]\n]+)\]\(sandbox:[^)\s]+\)")
 # A link whose address was looked up while the reply was shown, which the export lacks.
 _LOOKED_UP_LINK_RE = re.compile(r"\[([^\[\]\n]+)\]\(\{turn\d+[\w.]*\}\)")
 
+# What the ``variant`` of a draft is called in the note.
 _VARIANTS = {
     "chat_message": "Message",
     "document": "Document",
@@ -36,7 +37,18 @@ class Directive:
 
 
 def draft_label(variant: str) -> str:
-    """What a draft is called in the note."""
+    """Name a draft for the reader.
+
+    ChatGPT writes drafts in two ways, as ``:::writing{…}`` and as ``<WritingBlock>``. Both
+    ask here, so that the same kind of draft has the same name.
+
+    Args:
+        variant: What the draft says about its kind, or an empty text.
+
+    Returns:
+        The name that its block in the note starts with, "Canvas" for a kind that isn't
+        known.
+    """
     return _VARIANTS.get(variant, "Canvas")
 
 
@@ -53,6 +65,11 @@ def split_directives(text: str) -> list[str | Directive]:
     header: tuple[str, str] = ("", "")
 
     def finish() -> None:
+        """Turn the block that was just read into a draft, and add it to the pieces.
+
+        It uses the header and the lines collected so far. The label comes from the variant
+        only for ``:::writing``, as other blocks use that word for other things.
+        """
         name, attributes = header
         attrs = dict(_ATTRIBUTE_RE.findall(attributes))
         label = draft_label(attrs.get("variant", "")) if name == "writing" else "Canvas"
@@ -83,7 +100,19 @@ def split_directives(text: str) -> list[str | Directive]:
 
 
 def clean_assistant_text(text: str) -> str:
-    """Remove UI-only syntax that would render as noise outside ChatGPT."""
+    """Remove syntax of ChatGPT's page that would render as noise outside it.
+
+    Two kinds of link go, and only in ordinary text. One to a file in ChatGPT's sandbox
+    leads nowhere, so the words of the link stay, as inline code. One whose address was
+    looked up while the reply was shown, such as ``[Name]({turn0search1.url})``, has no
+    address in the export, so its words stay.
+
+    Args:
+        text: The prose of a reply, with its code in place or set aside.
+
+    Returns:
+        The text without those links. Everything else is unchanged.
+    """
     if "sandbox:" in text:
         text = map_prose(text, lambda s: _SANDBOX_LINK_RE.sub(r"`\1`", s))
     if "]({turn" in text:
